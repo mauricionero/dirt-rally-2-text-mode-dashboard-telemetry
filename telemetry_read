@@ -14,6 +14,44 @@
 
 I2C_BUS = 10
 
+# CH341 I²C clock mode. Change this one value when testing bus speed:
+# 0x60 = 20 kHz, 0x61 = 100 kHz, 0x62 = 400 kHz, 0x63 = 750 kHz.
+# 0x62 is the recommended value for the MCP23017 + SSD1306 bus.
+I2C_SPEED = 0x62
+# The OLED game mode is intentionally allowed to try the CH341's 750 kHz
+# setting. If the wiring becomes unstable, use 0x62 here instead.
+DOOM_I2C_SPEED = 0x63
+
+# When no supported game is open, the OLED changes to the Windows current-media
+# view.  These values are kept here so the behavior is easy to tune later.
+MEDIA_MODE_ENABLED = True
+MEDIA_POLL_INTERVAL = 1.0
+# Media-only refresh cadence. This keeps the equalizer responsive while the
+# UDP reader is idle; game packets still wake the socket immediately.
+MEDIA_REFRESH_INTERVAL = 0.01
+MEDIA_AUDIO_BLOCK_SIZE = 1024
+GAME_PACKET_TIMEOUT = 1.5
+# YouTube Music Desktop App/Pear Desktop can expose the current song through
+# its local API server. Enable the API Server/Companion Server plugin and
+# disable authentication, or place the generated Bearer token here. The old
+# YouTube Music Desktop App uses /query on port 9863; newer Pear builds use
+# /api/v1/song on port 26538.
+PEAR_MEDIA_ENABLED = True
+PEAR_MEDIA_URLS = (
+	'http://127.0.0.1:9863/query',
+	'http://127.0.0.1:9863/query/track',
+	'http://127.0.0.1:26538/api/v1/song',
+	'http://127.0.0.1:9863/api/v1/song',
+)
+PEAR_MEDIA_TOKEN = ''
+# Capture the default Windows output through WASAPI loopback for the three
+# media bars.  This runs in its own thread and keeps only the newest 3 values.
+MEDIA_AUDIO_EQ_ENABLED = True
+# When enabled, the MCP23017 LEDs show a five-step beat sequence in media
+# mode. Set to False to reserve the LEDs for the normal shift light only.
+MEDIA_BEAT_LEDS_ENABLED = True
+MEDIA_BEAT_LED_SEQUENCE_SECONDS = 0.30
+
 HIGH_RPM_PERCENTAGE = 7
 HIGH_RPM_PERCENTAGE_STEPS = 3
 
@@ -37,9 +75,15 @@ INITIAL_SLEEP = 3 # seconds
 ##################
 
 import socket
+import select
 import time
 import struct
-import curses
+try:
+	import curses
+except ImportError:
+	# The Windows dashboard does not use the Linux terminal renderer. Keeping
+	# this optional lets the telemetry data classes be reused by the GUI.
+	curses = None
 import random
 import sys
 import psutil
@@ -47,8 +91,20 @@ import signal
 import threading
 from time import strftime
 from time import gmtime
+from mini_display import MiniDisplay
+from media_provider import MediaProvider
+from audio_meter import WindowsAudioMeter
+from doom_mode import DoomMode
+from doom_wad_mode import run_wad_mode
 
-from smbus2 import SMBus
+USING_CH341 = False
+try:
+	from smbus2 import SMBus
+except ImportError:
+	# smbus2 depends on Linux fcntl and /dev/i2c-* devices. On Windows the
+	# same small SMBus surface is provided by the USB CH341A adapter.
+	from ch341_i2c import CH341Bus as SMBus
+	USING_CH341 = True
 # import evdev
 
 DIRT_IP = ""
@@ -57,11 +113,17 @@ RESEND_PORT = 20778
 
 # arguments
 RESEND_INFOS = False
+DOOM_MODE = False
 for arg in sys.argv:
 	if arg == "-s": # server: resend infos in RESEND_PORT port
 		RESEND_INFOS = True
 	elif arg == "-d": # debug: simulate data, no real telemetry
 		SIMULATED_DATA = True
+	elif arg == "--doom":
+		DOOM_MODE = True
+
+if DOOM_MODE:
+	I2C_SPEED = DOOM_I2C_SPEED
 
 
 class LanConnection:
@@ -102,11 +164,19 @@ class TelemetryData:
 	MAX_RPM_POS = 63
 	IDLE_RPM_POS = 64
 	MAX_GEARS_POS = 65
+	BREAK_TEMP_RL = 51
+	BREAK_TEMP_RR = 52
+	BREAK_TEMP_FL = 53
+	BREAK_TEMP_FR = 54
 
 	byte_size = 4
 	clear_state = True
 
 	sock = None
+	last_packet_at = 0.0
+	game_process_cache = False
+	game_process_checked_at = 0.0
+	GAME_PROCESS_POLL_INTERVAL = 0.25
 
 	infos = []
 	last_shift_light_states = []
@@ -126,6 +196,40 @@ class TelemetryData:
 	def setup():
 		TelemetryData.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 		TelemetryData.sock.bind((DIRT_IP, DIRT_PORT))
+		# select() supplies the wait; non-blocking recv lets us discard stale
+		# packets after a slow display write and keep only the newest telemetry.
+		TelemetryData.sock.setblocking(False)
+
+	@staticmethod
+	def game_is_running():
+		"""Return whether a supported Dirt Rally process is present."""
+		now = time.monotonic()
+		if now - TelemetryData.game_process_checked_at < TelemetryData.GAME_PROCESS_POLL_INTERVAL:
+			return TelemetryData.game_process_cache
+		TelemetryData.game_process_checked_at = now
+		try:
+			for process in psutil.process_iter(['name', 'exe']):
+				try:
+					parts = [process.info.get('name', ''), process.info.get('exe', '')]
+					normalized = ''.join(
+						char.lower() for part in parts for char in str(part or '')
+						if char.isalnum()
+					)
+					if 'dirtrally2' in normalized:
+						TelemetryData.game_process_cache = True
+						return True
+				except (psutil.NoSuchProcess, psutil.AccessDenied):
+					continue
+		except Exception:
+			pass
+		TelemetryData.game_process_cache = False
+		return TelemetryData.game_process_cache
+
+	@staticmethod
+	def has_recent_packet():
+		return bool(TelemetryData.last_packet_at) and (
+			time.monotonic() - TelemetryData.last_packet_at <= GAME_PACKET_TIMEOUT
+		)
 		
 	def read_data_position(data, pos):
 		return data[pos:pos+TelemetryData.byte_size]
@@ -146,8 +250,27 @@ class TelemetryData:
 		if SIMULATED_DATA:
 			TelemetryData.infos = FakeData.generate_fake_data()
 		else:
-			data, addr = TelemetryData.sock.recvfrom(1024) # buffer size
-			TelemetryData.infos = {
+			try:
+				read_timeout = MEDIA_REFRESH_INTERVAL if MEDIA_MODE_ENABLED else 0.5
+				readable, _, _ = select.select([TelemetryData.sock], [], [], read_timeout)
+				if not readable:
+					return TelemetryData.infos
+				data, addr = TelemetryData.sock.recvfrom(1024) # buffer size
+				# Drain the kernel queue.  Only the latest game state matters for a
+				# dashboard; rendering every stale frame creates visible lag.
+				while True:
+					try:
+						data, addr = TelemetryData.sock.recvfrom(1024)
+					except BlockingIOError:
+						break
+				minimum_size = (TelemetryData.MAX_GEARS_POS + 1) * TelemetryData.byte_size
+				if len(data) < minimum_size:
+					return TelemetryData.infos
+				TelemetryData.last_packet_at = time.monotonic()
+			except (socket.timeout, OSError):
+				return TelemetryData.infos
+			try:
+				new_infos = {
 				"run_time": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.RUN_TIME), 1),
 				"lap_time": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.LAP_TIME), 2),
 				"speed": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.SPEED_POS) * 3.6),
@@ -164,9 +287,16 @@ class TelemetryData:
 				"g_force_lon": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.G_FORCE_LON), 3),
 				"distance_driven": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.DISTANCE_DRIVEN_LAP) / 1000, 1),
 				"track_length": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.TRACK_LENGTH_TOTAL) / 1000, 1),
+				"break_temp_rl": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.BREAK_TEMP_RL)),
+				"break_temp_rr": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.BREAK_TEMP_RR)),
+				"break_temp_fl": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.BREAK_TEMP_FL)),
+				"break_temp_fr": round(TelemetryData.bit_stream_to_float32(data, TelemetryData.BREAK_TEMP_FR)),
 				"percent_distance": 0,
 				"max_speed": 0
-			}
+				}
+			except (ValueError, TypeError, struct.error, IndexError):
+				return TelemetryData.infos
+			TelemetryData.infos = new_infos
 			if TelemetryData.infos['rpm'] == 0:
 				TelemetryData.infos['gear'] = -2
 			TelemetryData.infos['percent_distance'] = 0 if TelemetryData.infos['track_length'] == 0 else int(TelemetryData.infos['distance_driven'] / TelemetryData.infos['track_length'] * 100)
@@ -612,6 +742,10 @@ class FakeData:
 		"position_z": 0.0,
 		"g_force_lat": 0.0,
 		"g_force_lon": 0.0,
+		"break_temp_rl": 30,
+		"break_temp_rr": 35,
+		"break_temp_fl": 40,
+		"break_temp_fr": 45,
 		"speed_x": 0,
 		"speed_y": 0,
 		"distance_driven": 0,
@@ -677,6 +811,10 @@ class FakeData:
 			FakeData.distance_driven = 0
 		
 		percent_distance = 0 if FakeData.track_length == 0 else int(FakeData.distance_driven / FakeData.track_length * 100)
+		break_temp_fl = FakeData.last_data['break_temp_fl'] + random.randrange(-1, 3)
+		break_temp_fr = FakeData.last_data['break_temp_fr'] + random.randrange(-1, 3)
+		break_temp_rl = FakeData.last_data['break_temp_rl'] + random.randrange(-1, 2)
+		break_temp_rr = FakeData.last_data['break_temp_rr'] + random.randrange(-1, 2)
 		
 		FakeData.last_data = {
 			"run_time": round(run_time, 1),
@@ -693,6 +831,10 @@ class FakeData:
 			"position_z": position_z,
 			"g_force_lat": g_force_lat,
 			"g_force_lon": g_force_lon,
+			"break_temp_rl": int(break_temp_rl),
+			"break_temp_rr": int(break_temp_rr),
+			"break_temp_fl": int(break_temp_fl),
+			"break_temp_fr": int(break_temp_fr),
 			"track_length": round(FakeData.track_length / 1000.0, 1),
 			"distance_driven": round(FakeData.distance_driven / 1000.0, 1),
 			"percent_distance": percent_distance
@@ -729,6 +871,12 @@ class Mcp23017Driver:
 	def __init__(self, smBus, address = 0x20):
 		self.bus = smBus
 		self.address = address
+		# Keep the two output bytes per instance.  Each sync_data() call writes
+		# at most one byte for GPA and one byte for GPB, only when dirty.
+		self.mem_inout = {self.GPA: 0, self.GPB: 0}
+		self.inout_dirt = {self.GPA: False, self.GPB: False}
+		self.mem_values = {self.GPA: 0, self.GPB: 0}
+		self.values_dirt = {self.GPA: False, self.GPB: False}
 	
 	def switch_to_output(self, position, set_output = True, dont_sync = False):
 		if position >= 8:
@@ -737,12 +885,12 @@ class Mcp23017Driver:
 		else:
 			GP = self.GPA
 			pin = position
-		self.inout_dirt[GP] = True
-		
+		old_value = self.mem_inout[GP]
 		if set_output:
 			self.mem_inout[GP] &= ~(1 << pin)
 		else:
 			self.mem_inout[GP] |= (1 << pin)
+		self.inout_dirt[GP] |= self.mem_inout[GP] != old_value
 		
 		if dont_sync:
 			return
@@ -756,12 +904,12 @@ class Mcp23017Driver:
 		else:
 			GP = self.GPA
 			pin = position
-		self.values_dirt[GP] = True
-		
+		old_value = self.mem_values[GP]
 		if value:
 			self.mem_values[GP] |= (1 << pin)
 		else:
 			self.mem_values[GP] &= ~(1 << pin)
+		self.values_dirt[GP] |= self.mem_values[GP] != old_value
 		
 		if dont_sync:
 			return
@@ -803,13 +951,18 @@ class Mcp23017Calls:
 	# https://learn.adafruit.com/adafruit-mcp23017-i2c-gpio-expander/python-circuitpython
 
 	mcp = None
+	bus = None
 
 	def setup():
 		# Specify the new address with a keyword parameter if you set any of the A0, A1, A2
 		# mcp = MCP23017(smBus, address=0x20)  # MCP23017 w/ A0 set
 		# For the MCP23017 you specify a pin number from
 		# 0 to 7 for the GPIOA0...GPIOA7, 8 to 15 for the GPIOB0...GPIOB7 pins (i.e. pin 12 is GPIOB4)
-		smBus = SMBus(I2C_BUS)
+		if USING_CH341:
+			smBus = SMBus(I2C_BUS, speed=I2C_SPEED)
+		else:
+			smBus = SMBus(I2C_BUS)
+		Mcp23017Calls.bus = smBus
 		Mcp23017Calls.mcp = Mcp23017Driver(smBus, address=Mcp23017Calls.ADDRESS)
 	
 	def set_pin(position, set_output = True, dont_sync = False):
@@ -846,6 +999,7 @@ class ShiftLightLeds:
 	RED_LED_2 = Mcp23017Calls.GPIOA[3] # very high RPM
 	SHIFTLIGHT_LEDS = [GREEN_LED_1, YELLOW_LED_1, YELLOW_LED_2, RED_LED_1, RED_LED_2]
 	SHIFTLIGHT_LEDS_SIZE = len(SHIFTLIGHT_LEDS)
+	last_media_led_count = 0
 
 	def setup():
 		for pin_position in ShiftLightLeds.SHIFTLIGHT_LEDS:
@@ -856,9 +1010,20 @@ class ShiftLightLeds:
 		for pin_position in ShiftLightLeds.SHIFTLIGHT_LEDS:
 			Mcp23017Calls.output(pin_position, value=False, dont_sync=True)
 		Mcp23017Calls.sync_data()
+		ShiftLightLeds.last_media_led_count = 0
 	
-	def set_onoff(pin_position, value = True):
-		Mcp23017Calls.output(pin_position, value)
+	def set_onoff(pin_position, value = True, dont_sync = False):
+		Mcp23017Calls.output(pin_position, value, dont_sync=dont_sync)
+
+	def set_media_led_count(count):
+		"""Show 0..5 LEDs with one MCP23017 sync for the whole sequence step."""
+		count = max(0, min(ShiftLightLeds.SHIFTLIGHT_LEDS_SIZE, int(count)))
+		if count == ShiftLightLeds.last_media_led_count:
+			return
+		for index, pin_position in enumerate(ShiftLightLeds.SHIFTLIGHT_LEDS):
+			ShiftLightLeds.set_onoff(pin_position, index < count, dont_sync=True)
+		Mcp23017Calls.sync_data()
+		ShiftLightLeds.last_media_led_count = count
 	
 	def blink(pin_position, sleep_time):
 		Mcp23017Calls.blink(pin_position, sleep_time)
@@ -1002,36 +1167,149 @@ class Display7Segments:
 		Display7Segments.set_gear()
 
 
-def main():
+def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
+	if use_curses and curses is None:
+		raise RuntimeError('O modo de terminal requer curses; use a interface Windows sem curses.')
 	TelemetryData.setup()
 	Retransmit.setup()
 
 	Mcp23017Calls.setup()
 	ShiftLightLeds.setup()
 	Display7Segments.setup()
+	display_online = False
+	try:
+		MiniDisplay.setup(Mcp23017Calls.bus)
+		display_online = True
+	except Exception as exc:
+		# The telemetry/curses panel and shift LEDs can still run if the
+		# optional SSD1306 is unplugged or its I2C write fails.
+		print('SSD1306 disabled:', exc)
 	threading.Thread(target=ShiftLightLeds.hello).start()
 	threading.Thread(target=Display7Segments.hello).start()
 
 	time.sleep(INITIAL_SLEEP)
 	
-	WindowDraw.setup()
-	WindowDraw.draw_interface()
+	if use_curses:
+		WindowDraw.setup()
+		WindowDraw.draw_interface()
 	last_gear = None
 	last_max_rpm = None
 	last_max_speed = 0
 	best_lap_time = 0.00
 	last_lap_time = 0.00
 	last_completed_laps = 0
+	race_finished_state = False
+	finished_snapshot = None
 
 	mx = 0
 	my = 0
 	mz = 0
+	media_provider = None
+	audio_meter = None
+	media_beat_started_at = None
+	media_beat_last_serial = 0
+	media_beat_song_key = None
+	if MEDIA_MODE_ENABLED and not SIMULATED_DATA:
+		media_provider = MediaProvider(
+			poll_interval=MEDIA_POLL_INTERVAL,
+			pear_urls=PEAR_MEDIA_URLS if PEAR_MEDIA_ENABLED else (),
+			pear_token=PEAR_MEDIA_TOKEN,
+		)
+		media_provider.start()
+		if MEDIA_AUDIO_EQ_ENABLED:
+			audio_meter = WindowsAudioMeter(block_size=MEDIA_AUDIO_BLOCK_SIZE)
+			audio_meter.start()
 
 	# skip_frame_count = 0
 
 	telemetry = TelemetryData()
-	while True:
+	while stop_event is None or not stop_event.is_set():
+		if run_event is not None and not run_event.wait(0.1):
+			continue
 		infos = TelemetryData.read_data()
+
+		# A supported game has priority over media.  The UDP timestamp also keeps
+		# the panel in telemetry mode during the few moments before the process
+		# name becomes visible to psutil.
+		game_open = (
+			SIMULATED_DATA or
+			TelemetryData.game_is_running() or
+			TelemetryData.has_recent_packet()
+		)
+		if audio_meter is not None:
+			audio_meter.set_active(not game_open)
+		if not game_open:
+			media = media_provider.latest if media_provider is not None else None
+			if audio_meter is not None:
+				media_song_key = None
+				if media and media.get('available'):
+					media_song_key = (
+						media.get('title', ''), media.get('artist', ''), media.get('album', '')
+					)
+				if media_song_key != media_beat_song_key:
+					audio_meter.reset_dynamics()
+					media_beat_song_key = media_song_key
+			if MEDIA_BEAT_LEDS_ENABLED and audio_meter is not None:
+				beat_serial = audio_meter.beat_serial
+				if beat_serial != media_beat_last_serial:
+					media_beat_last_serial = beat_serial
+					media_beat_started_at = time.monotonic()
+				if media_beat_started_at is None:
+					led_count = 0
+				else:
+					elapsed = time.monotonic() - media_beat_started_at
+					if elapsed >= MEDIA_BEAT_LED_SEQUENCE_SECONDS:
+						led_count = 0
+						media_beat_started_at = None
+					else:
+						step_time = MEDIA_BEAT_LED_SEQUENCE_SECONDS / ShiftLightLeds.SHIFTLIGHT_LEDS_SIZE
+
+						led_count = min(ShiftLightLeds.SHIFTLIGHT_LEDS_SIZE, int(elapsed / step_time) + 1)
+				ShiftLightLeds.set_media_led_count(led_count)
+			else:
+				ShiftLightLeds.set_media_led_count(0)
+			if display_online:
+				media = media_provider.latest if media_provider is not None else None
+				audio_levels = audio_meter.levels if audio_meter is not None else None
+				MiniDisplay.update_media(media or {'available': False}, audio_levels=audio_levels)
+				flush_result = MiniDisplay.flush(max_bytes=160, max_runs=12, time_budget_ms=4.0)
+				if flush_result.get('error'):
+					print('SSD1306 write skipped:', flush_result['error'])
+			continue
+
+		# Media LEDs must never remain active when telemetry has priority.
+		media_beat_started_at = None
+		media_beat_last_serial = audio_meter.beat_serial if audio_meter is not None else 0
+		media_beat_song_key = None
+		ShiftLightLeds.set_media_led_count(0)
+		if display_online:
+			MiniDisplay.enter_dashboard()
+		# A timeout, malformed packet, or transient socket error means: keep the
+		# last display state and try the next UDP packet instead of crashing.
+		if not isinstance(infos, dict) or not infos:
+			if display_online:
+				MiniDisplay.flush(max_bytes=160, max_runs=12, time_budget_ms=4.0)
+			continue
+
+		# Dirt Rally can reset lap_time/completed_laps immediately after the
+		# finish packet. Keep the final result visible until a new stage starts.
+		raw_infos = infos.copy()
+		new_stage_started = (
+			race_finished_state and
+			raw_infos.get('run_time', 0) > 0 and
+			raw_infos.get('lap_time', 0) > 0 and
+			raw_infos.get('completed_laps', 0) == 0 and
+			raw_infos.get('distance_driven', 0) < 0.2
+		)
+		if new_stage_started:
+			race_finished_state = False
+			finished_snapshot = None
+			best_lap_time = 0.00
+			last_lap_time = 0.00
+			last_completed_laps = 0
+		elif race_finished_state and finished_snapshot is not None:
+			for key in ('lap_time', 'completed_laps', 'total_laps', 'best_lap_time'):
+				infos[key] = finished_snapshot[key]
 
 		# # small optimization, process only every 2 data received
 		# skip_frame_count += 1
@@ -1047,41 +1325,47 @@ def main():
 
 		position = 0
 
-		resized = curses.is_term_resized(WindowDraw.window_rows, WindowDraw.window_cols)
-		if resized:
-			WindowDraw.recalculate_values(infos['idle_rpm'], infos['max_rpm'])
-			WindowDraw.draw_interface()
+		if use_curses:
+			resized = curses.is_term_resized(WindowDraw.window_rows, WindowDraw.window_cols)
+			if resized:
+				WindowDraw.recalculate_values(infos['idle_rpm'], infos['max_rpm'])
+				WindowDraw.draw_interface()
 
-		if last_max_rpm != infos['max_rpm'] or WindowDraw.rpm_max_size == 0:
-			WindowDraw.recalculate_values(infos['idle_rpm'], infos['max_rpm'])
+		if last_max_rpm != infos['max_rpm'] or (use_curses and WindowDraw.rpm_max_size == 0):
+			if use_curses:
+				WindowDraw.recalculate_values(infos['idle_rpm'], infos['max_rpm'])
 			last_max_rpm = infos['max_rpm']
 			last_lap_time = 0
 			Display7Segments.set_gear()
 			telemetry.recalculate_values()
 			if infos['max_rpm'] != 0:
 				last_max_speed = 0
+				if display_online:
+					MiniDisplay.set_max_speed(0, reset=True)
 				best_lap_time = 0.00
 				last_completed_laps = 0
 
 		telemetry.shift_light()
-		WindowDraw.print_shift_light(infos['rpm'])
-
-		WindowDraw.print_rpm(infos['rpm'], infos['max_rpm'], infos['idle_rpm'])
-		WindowDraw.rpm_window.refresh()
-		WindowDraw.shiftlight_window[WindowDraw.LEFT].refresh()
-		WindowDraw.shiftlight_window[WindowDraw.RIGHT].refresh()
-
-		WindowDraw.print_distance(infos['distance_driven'], infos['track_length'], infos['percent_distance'])
+		if use_curses:
+			WindowDraw.print_shift_light(infos['rpm'])
+			WindowDraw.print_rpm(infos['rpm'], infos['max_rpm'], infos['idle_rpm'])
+			WindowDraw.rpm_window.refresh()
+			WindowDraw.shiftlight_window[WindowDraw.LEFT].refresh()
+			WindowDraw.shiftlight_window[WindowDraw.RIGHT].refresh()
+			WindowDraw.print_distance(infos['distance_driven'], infos['track_length'], infos['percent_distance'])
 		
 		if infos['gear'] != last_gear:
-			WindowDraw.print_gear(infos['gear'])
-			WindowDraw.gear_window.refresh()
+			if use_curses:
+				WindowDraw.print_gear(infos['gear'])
+				WindowDraw.gear_window.refresh()
 			last_gear = infos['gear']
 			Display7Segments.set_gear(infos['gear'])
 		
 		if last_max_speed < infos['speed']:
 			last_max_speed = infos['speed']
 		infos['max_speed'] = last_max_speed
+
+		previous_lap_time = last_lap_time
 
 		# first lap
 		if infos['completed_laps'] == 0 and infos['lap_time'] > 0:
@@ -1095,25 +1379,109 @@ def main():
 		last_lap_time = infos['lap_time']
 
 		infos['best_lap_time'] = best_lap_time
+		current_race_finished = (
+			infos.get('total_laps', 0) > 0 and
+			infos.get('completed_laps', 0) >= infos.get('total_laps', 0)
+		)
+		if current_race_finished:
+			# The finish packet may already have reset lap_time to zero. Keep the
+			# last complete lap value in the final snapshot and terminal output.
+			if infos.get('lap_time', 0) < previous_lap_time:
+				infos['lap_time'] = previous_lap_time
+			race_finished_state = True
+			infos['race_finished'] = True
+			finished_snapshot = infos.copy()
+		elif race_finished_state and finished_snapshot is not None:
+			infos['race_finished'] = True
+		else:
+			infos['race_finished'] = False
 
-		WindowDraw.debug(infos)
+		if on_update is not None:
+			on_update(infos.copy())
 
-		WindowDraw.window.addstr(0, 0, '')
-		WindowDraw.window.refresh()
+		if display_online:
+			try:
+				# update() only changes the local framebuffer.  flush() is bounded,
+				# so a slow CH341 can never accumulate an unbounded write queue.
+				MiniDisplay.update(infos)
+				flush_result = MiniDisplay.flush(max_bytes=160, max_runs=12, time_budget_ms=4.0)
+				if flush_result.get('error'):
+					print('SSD1306 write skipped:', flush_result['error'])
+			except Exception as exc:
+				display_online = False
+				print('SSD1306 disabled:', exc)
+
+		if use_curses:
+			WindowDraw.debug(infos)
+			WindowDraw.window.addstr(0, 0, '')
+			WindowDraw.window.refresh()
+
+	if media_provider is not None:
+		media_provider.stop()
+	if audio_meter is not None:
+		audio_meter.stop()
+	shutdown_hardware()
+
+
+def clear_mini_display():
+	try:
+		if MiniDisplay.ssd is None:
+			return
+		MiniDisplay.ssd.clear_screen()
+		while MiniDisplay.pending_bytes():
+			result = MiniDisplay.flush(max_bytes=1024, max_runs=128, time_budget_ms=1000)
+			if result.get('error'):
+				break
+	except Exception:
+		pass
+
+
+def shutdown_hardware():
+	# Cleanup is safe even when setup only partially completed.
+	for cleanup in (
+		ShiftLightLeds.clear_output,
+		Display7Segments.clear_output,
+	):
+		try:
+			cleanup()
+		except Exception:
+			pass
+	clear_mini_display()
+	for resource in (Retransmit.cc, Retransmit.ss, TelemetryData.sock, Mcp23017Calls.bus):
+		try:
+			if resource is not None:
+				resource.close()
+		except Exception:
+			pass
 
 
 def exit_gracefully(*args):
-	ShiftLightLeds.clear_output()
-	Display7Segments.clear_output()
-	TelemetryData.sock.close()
-	Retransmit.ss.close()
-	exit(0)
+	# Ctrl+C can arrive before optional retransmission is initialized.
+	shutdown_hardware()
+	raise SystemExit(0)
+
+
+def doom_main():
+	"""Run the WAD-backed Doom adapter, with the tiny raycaster as fallback."""
+	print(f'DOOM OLED mode | CH341 I2C speed: 0x{I2C_SPEED:02X}')
+	Mcp23017Calls.setup()
+	ShiftLightLeds.setup()
+	Display7Segments.setup()
+	try:
+		MiniDisplay.setup(Mcp23017Calls.bus)
+		# Doom changes most of the framebuffer every frame. Use the same large
+		# chunks already proven during the OLED's initial full refresh.
+		MiniDisplay.ssd.DATA_CHUNK = MiniDisplay.ssd.FULL_DATA_CHUNK
+		if not run_wad_mode(MiniDisplay.ssd, MiniDisplay.flush):
+			print('DOOM: usando o raycaster interno como fallback')
+			DoomMode(MiniDisplay.ssd, MiniDisplay.flush).run()
+	finally:
+		shutdown_hardware()
 
 if __name__ == '__main__':
 	for sig in (signal.SIGABRT, signal.SIGILL, signal.SIGINT, signal.SIGSEGV, signal.SIGTERM):
 		signal.signal(sig, exit_gracefully)
-	main()
-	ShiftLightLeds.clear_output()
-	Display7Segments.clear_output()
-	Retransmit.ss.close()
-	TelemetryData.sock.close()
+	if DOOM_MODE:
+		doom_main()
+	else:
+		main()

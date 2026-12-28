@@ -1,0 +1,8 @@
+pyinstaller>=6.0
+pillow>=10.0
+winsdk>=1.0.0b10
+winrt-Windows.Media.Control>=4.0.0
+winrt-Windows.Storage.Streams>=4.0.0
+numpy>=1.26
+soundcard>=0.4.6
+pygame>=2.6.0

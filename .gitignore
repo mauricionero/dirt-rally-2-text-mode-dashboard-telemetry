@@ -1,0 +1,15 @@
+# Generated Windows build artifacts
+/dist/
+/build/
+/NRS-Rally-Dashboard.spec
+/assets/logo.ico
+/dist/NRS-Rally-Dashboard.exe
+/NRS-Rally-Dashboard.exe
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# User-provided Doom WADs are not committed; keep the directory itself.
+/wad/*
+!/wad/.gitkeep

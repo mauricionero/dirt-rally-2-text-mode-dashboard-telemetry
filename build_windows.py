@@ -1,0 +1,107 @@
+"""Build the Windows GUI executable with the project's logo embedded."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+from PIL import Image
+
+
+ROOT = Path(__file__).resolve().parent
+ASSETS = ROOT / 'assets'
+SOURCE_LOGO = ASSETS / 'icon.png'
+ICON = ASSETS / 'logo.ico'
+
+
+def make_icon():
+	if not SOURCE_LOGO.exists():
+		raise SystemExit(f'Missing {SOURCE_LOGO.name} in the project folder.')
+	ASSETS.mkdir(exist_ok=True)
+
+	with Image.open(SOURCE_LOGO) as source:
+		image = source.convert('RGBA')
+		image.thumbnail((256, 256), Image.Resampling.LANCZOS)
+		canvas = Image.new('RGBA', (256, 256), (0, 0, 0, 0))
+		left = (256 - image.width) // 2
+		top = (256 - image.height) // 2
+		canvas.alpha_composite(image, (left, top))
+		canvas.save(
+			ICON,
+			format='ICO',
+			sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+		)
+
+
+def build():
+	make_icon()
+	command = [
+		sys.executable,
+		'-m',
+		'PyInstaller',
+		'--noconfirm',
+		'--clean',
+		'--onefile',
+		'--windowed',
+		'--name',
+		'NRS-Rally-Dashboard',
+		'--icon',
+		str(ICON),
+		'--distpath',
+		str(ROOT),
+		'--add-data',
+		f'{ICON};.',
+		'--add-data',
+		f'{ROOT / "telemetry_read"};.',
+		'--hidden-import',
+		'mini_display',
+		'--hidden-import',
+		'ssd1306',
+		'--hidden-import',
+		'mcp23017',
+		'--hidden-import',
+		'ch341_i2c',
+		'--hidden-import',
+		'media_provider',
+		'--hidden-import',
+		'audio_meter',
+		'--hidden-import',
+		'doom_mode',
+		'--hidden-import',
+		'doom_wad_mode',
+		'--hidden-import',
+		'duum',
+		'--hidden-import',
+		'duum.engine',
+		'--hidden-import',
+		'duum.hostapi',
+		'--hidden-import',
+		'duum.hosts',
+		'--hidden-import',
+		'duum.hosts.desktop',
+		'--hidden-import',
+		'duum.raster',
+		'--paths',
+		str(ROOT / 'vendor' / 'duum'),
+		'--hidden-import',
+		'numpy',
+		'--hidden-import',
+		'soundcard',
+		'--hidden-import',
+		'pygame',
+		'--hidden-import',
+		'winsdk.windows.media.control',
+		'--hidden-import',
+		'winsdk.windows.storage.streams',
+		'--hidden-import',
+		'winrt.windows.media.control',
+		'--hidden-import',
+		'winrt.windows.storage.streams',
+		str(ROOT / 'dashboard.py'),
+	]
+	print('Building NRS-Rally-Dashboard.exe...')
+	subprocess.run(command, cwd=ROOT, check=True)
+	print(f'Created {ROOT / "NRS-Rally-Dashboard.exe"}')
+
+
+if __name__ == '__main__':
+	build()

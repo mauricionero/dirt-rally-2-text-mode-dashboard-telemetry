@@ -7,12 +7,10 @@ import signal
 import time
 import subprocess
 import threading
+import re
 
-import board
-import RPi.GPIO as GPIO
-import busio
-from adafruit_mcp230xx.mcp23017 import MCP23017
-import adafruit_mcp4725
+from ch341_i2c import CH341Bus
+from mcp23017 import Mcp23017Driver
 # from luma.oled.device import ssd1331
 
 SERVER_PORT = 20778
@@ -30,6 +28,7 @@ GEAR_POS = 9
 
 
 # arguments
+SERVER_IP = None
 i = 0
 for arg in sys.argv:
 	if arg == "-i":
@@ -43,22 +42,24 @@ class Debug:
 
 
 class GpioCalls:
+	HIGH = True
+	LOW = False
+
 	def setup():
-		# setup gpio
-		GPIO.setmode(GPIO.BCM)
+		pass
 	
 	def output(pin, value):
-		GPIO.output(pin, value)
+		pass
 	
 	def blink(pin, sleep_time):
-		GpioCalls.output(pin, GPIO.HIGH)
+		GpioCalls.output(pin, GpioCalls.HIGH)
 		time.sleep(sleep_time)
-		GpioCalls.output(pin, GPIO.LOW)
+		GpioCalls.output(pin, GpioCalls.LOW)
 	
 	def inverted_blink(pin, sleep_time):
-		GpioCalls.output(pin, GPIO.LOW)
+		GpioCalls.output(pin, GpioCalls.LOW)
 		time.sleep(sleep_time)
-		GpioCalls.output(pin, GPIO.HIGH)
+		GpioCalls.output(pin, GpioCalls.HIGH)
 	
 	def hello():
 		for pin_position in ShiftLightLeds.SHIFTLIGHT_LEDS:
@@ -88,41 +89,32 @@ class Mcp23017Calls:
 	# https://learn.adafruit.com/adafruit-mcp23017-i2c-gpio-expander/python-circuitpython
 
 	mcp = None
-
-	pins = []
+	bus = None
 
 	def setup():
-		# Specify the new address with a keyword parameter if you set any of the A0, A1, A2
-		# mcp = MCP23017(i2c, address=0x21)  # MCP23017 w/ A0 set
-		# For the MCP23017 you specify a pin number from
-		# 0 to 7 for the GPIOA0...GPIOA7, 8 to 15 for the GPIOB0...GPIOB7 pins (i.e. pin 12 is GPIOB4)
-		i2c = busio.I2C(board.SCL, board.SDA)
-		Mcp23017Calls.mcp = MCP23017(i2c, address=Mcp23017Calls.ADDRESS)
-		for _ in range(16): # 0..15
-			Mcp23017Calls.pins.append(None)
+		Mcp23017Calls.bus = CH341Bus(0)
+		Mcp23017Calls.mcp = Mcp23017Driver(Mcp23017Calls.bus, address=Mcp23017Calls.ADDRESS)
 	
 	def set_pin(position):
-		Mcp23017Calls.pins[position] = Mcp23017Calls.mcp.get_pin(position)
-		Mcp23017Calls.pins[position].switch_to_output(value=True)
-		# pin.direction = digitalio.Direction.INPUT
+		Mcp23017Calls.mcp.switch_to_output(position, set_output=True)
 	
 	def test_all(value = True):
 		for position in range(16): # 0..15
 			Mcp23017Calls.set_pin(position)
-			Mcp23017Calls.pins[position].value = value
+			Mcp23017Calls.mcp.set_pin_value(position, value)
 	
 	def output(position, value = True):
-		Mcp23017Calls.pins[position].value = value
+		Mcp23017Calls.mcp.set_pin_value(position, value)
 	
 	def blink(position, sleep_time):
-		Mcp23017Calls.pins[position].value = True
+		Mcp23017Calls.mcp.set_pin_value(position, True)
 		time.sleep(sleep_time)
-		Mcp23017Calls.pins[position].value = False
+		Mcp23017Calls.mcp.set_pin_value(position, False)
 	
 	def inverted_blink(position, sleep_time):
-		Mcp23017Calls.pins[position].value = False
+		Mcp23017Calls.mcp.set_pin_value(position, False)
 		time.sleep(sleep_time)
-		Mcp23017Calls.pins[position].value = True
+		Mcp23017Calls.mcp.set_pin_value(position, True)
 
 
 # binary to analog 
@@ -134,6 +126,7 @@ class Mcp4725Calls:
 	MAX_NORMALIZED_VALUE = 1.0 # 0.0 - 1.0, 3,3V
 
 	dac = None
+	bus = None
 
 	# 3 ways to use:
 	# dac.value for 16-bit value (0-65535)
@@ -141,14 +134,14 @@ class Mcp4725Calls:
 	# dac.normalized_value for 0.0 to 1.0
 
 	def setup():
-		i2c = busio.I2C(board.SCL, board.SDA)
-		Mcp4725Calls.dac = adafruit_mcp4725.MCP4725(i2c, address=Mcp4725Calls.ADDRESS)
+		Mcp4725Calls.bus = Mcp23017Calls.bus
 	
 	def set_normalized_value(norm_value):
 		if norm_value > Mcp4725Calls.MAX_NORMALIZED_VALUE:
 			norm_value = Mcp4725Calls.MAX_NORMALIZED_VALUE
 		
-		Mcp4725Calls.dac.normalized_value = norm_value
+		raw_value = int(norm_value * Mcp4725Calls.MAX_RAW_VALUE)
+		Mcp4725Calls.bus.write(Mcp4725Calls.ADDRESS, ((raw_value >> 8) & 0x0F, raw_value & 0xFF))
 
 
 class ShiftLightLeds:
@@ -387,9 +380,17 @@ class DataComunication:
 	def get_network_ips():
 		if DataComunication.network_ips:
 			return DataComunication.network_ips
-		
-		DataComunication.network_ips = subprocess.check_output(['/home/pi/bin/network_ips'], shell=True, text=True)
-		DataComunication.network_ips = DataComunication.network_ips.splitlines()
+
+		if sys.platform == "win32":
+			arp_output = subprocess.check_output(
+				["arp", "-a"], text=True, errors="ignore"
+			)
+			ips = re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", arp_output)
+			DataComunication.network_ips = ["127.0.0.1"] + ips
+		else:
+			DataComunication.network_ips = subprocess.check_output(
+				["/home/pi/bin/network_ips"], shell=True, text=True
+			).splitlines()
 
 		return DataComunication.network_ips
 
@@ -612,6 +613,7 @@ def main():
 	# Display7Segments.hello()
 
 	data_com = DataComunication()
+	DataComunication.server_ip = SERVER_IP
 	data_com.try_to_connect_socket()
 	
 	ShiftLightLeds.clear_output()
