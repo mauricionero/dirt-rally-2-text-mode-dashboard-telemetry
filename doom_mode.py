@@ -88,14 +88,16 @@ class WindowsConsoleInput:
 				self.handle = None
 			else:
 				self.old_mode = mode.value
+				# Doom uses keyboard and the wheel only. Do not enable console mouse
+				# capture: the terminal remains a normal mouse surface while playing.
 				new_mode = (
 					mode.value |
-					self.ENABLE_EXTENDED_FLAGS |
-					self.ENABLE_MOUSE_INPUT
+					self.ENABLE_EXTENDED_FLAGS
 				) & ~(
 					self.ENABLE_QUICK_EDIT_MODE |
 					self.ENABLE_LINE_INPUT |
-					self.ENABLE_ECHO_INPUT
+					self.ENABLE_ECHO_INPUT |
+					self.ENABLE_MOUSE_INPUT
 				)
 				kernel32.SetConsoleMode(self.handle, new_mode)
 		except Exception:

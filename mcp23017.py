@@ -8,9 +8,10 @@ class Mcp23017Driver:
 	def __init__(self, bus, address=0x20):
 		self.bus = bus
 		self.address = address
-		self.mem_inout = [0x00, 0x00]
+		# The MCP23017 powers up with all pins configured as inputs.
+		self.mem_inout = [0xFF, 0xFF]
 		self.mem_values = [0x00, 0x00]
-		self.inout_dirty = [False, False]
+		self.inout_dirty = [True, True]
 		self.values_dirty = [False, False]
 
 	def _position(self, position):

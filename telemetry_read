@@ -29,6 +29,8 @@ MEDIA_POLL_INTERVAL = 1.0
 # Media-only refresh cadence. This keeps the equalizer responsive while the
 # UDP reader is idle; game packets still wake the socket immediately.
 MEDIA_REFRESH_INTERVAL = 0.01
+# 1024 samples reduce the audio-to-LED decision latency to about 23 ms at
+# 44.1 kHz. The 40..80 Hz band still contains the 43 Hz FFT bin.
 MEDIA_AUDIO_BLOCK_SIZE = 1024
 GAME_PACKET_TIMEOUT = 1.5
 # YouTube Music Desktop App/Pear Desktop can expose the current song through
@@ -38,6 +40,7 @@ GAME_PACKET_TIMEOUT = 1.5
 # /api/v1/song on port 26538.
 PEAR_MEDIA_ENABLED = True
 PEAR_MEDIA_URLS = (
+	'http://127.0.0.1:9863/api/v1/state',
 	'http://127.0.0.1:9863/query',
 	'http://127.0.0.1:9863/query/track',
 	'http://127.0.0.1:26538/api/v1/song',
@@ -51,6 +54,15 @@ MEDIA_AUDIO_EQ_ENABLED = True
 # mode. Set to False to reserve the LEDs for the normal shift light only.
 MEDIA_BEAT_LEDS_ENABLED = True
 MEDIA_BEAT_LED_SEQUENCE_SECONDS = 0.30
+# When there is no supported game and no current media session, run the screen
+# saver after a short idle period. Photos and procedural savers share one draw.
+MEDIA_SCREEN_SAVER_ENABLED = True
+MEDIA_SCREEN_SAVER_DELAY_SECONDS = 5.0
+MEDIA_SCREEN_SAVER_INTERVAL_SECONDS = 30.0
+# None keeps every available photo/protector enabled. The Windows dashboard
+# replaces this with a map of item ids when the user changes the checkboxes.
+MEDIA_SCREEN_SAVER_ITEMS = None
+MEDIA_ACTIVITY_DEBOUNCE_SECONDS = 0.35
 
 HIGH_RPM_PERCENTAGE = 7
 HIGH_RPM_PERCENTAGE_STEPS = 3
@@ -86,7 +98,12 @@ except ImportError:
 	curses = None
 import random
 import sys
-import psutil
+import ctypes
+from ctypes import wintypes
+try:
+	import psutil
+except ImportError:
+	psutil = None
 import signal
 import threading
 from time import strftime
@@ -94,8 +111,6 @@ from time import gmtime
 from mini_display import MiniDisplay
 from media_provider import MediaProvider
 from audio_meter import WindowsAudioMeter
-from doom_mode import DoomMode
-from doom_wad_mode import run_wad_mode
 
 USING_CH341 = False
 try:
@@ -124,6 +139,89 @@ for arg in sys.argv:
 
 if DOOM_MODE:
 	I2C_SPEED = DOOM_I2C_SPEED
+
+
+# Process markers are deliberately separate from telemetry readers so more
+# supported games can be added without changing the detection mechanism.
+SUPPORTED_GAME_PROCESS_MARKERS = ('dirtrally2',)
+
+
+if sys.platform == 'win32':
+	class _ProcessEntry32W(ctypes.Structure):
+		_fields_ = (
+			('dwSize', wintypes.DWORD),
+			('cntUsage', wintypes.DWORD),
+			('th32ProcessID', wintypes.DWORD),
+			('th32DefaultHeapID', ctypes.c_size_t),
+			('th32ModuleID', wintypes.DWORD),
+			('cntThreads', wintypes.DWORD),
+			('th32ParentProcessID', wintypes.DWORD),
+			('pcPriClassBase', wintypes.LONG),
+			('dwFlags', wintypes.DWORD),
+			('szExeFile', wintypes.WCHAR * 260),
+		)
+
+	_win32_kernel32 = None
+
+
+def _native_windows_process_names():
+	"""Return normalized executable names using the Win32 Tool Help API."""
+	if sys.platform != 'win32':
+		return ()
+	global _win32_kernel32
+	try:
+		if _win32_kernel32 is None:
+			_win32_kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+			_win32_kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+			_win32_kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+			_win32_kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+			_win32_kernel32.Process32FirstW.restype = wintypes.BOOL
+			_win32_kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+			_win32_kernel32.Process32NextW.restype = wintypes.BOOL
+			_win32_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+			_win32_kernel32.CloseHandle.restype = wintypes.BOOL
+
+		snapshot = _win32_kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+		invalid_handle = ctypes.c_void_p(-1).value
+		if snapshot == invalid_handle:
+			return ()
+		try:
+			entry = _ProcessEntry32W()
+			entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+			names = []
+			if _win32_kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+				while True:
+					name = ''.join(char.lower() for char in entry.szExeFile if char.isalnum())
+					if name:
+						names.append(name)
+					if not _win32_kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+						break
+			return tuple(names)
+		finally:
+			_win32_kernel32.CloseHandle(snapshot)
+	except Exception:
+		return ()
+
+
+def _fallback_process_names():
+	"""Keep the old path available for Linux development environments."""
+	if psutil is None:
+		return ()
+	names = []
+	try:
+		for process in psutil.process_iter(['name']):
+			try:
+				name = ''.join(
+					char.lower() for char in str(process.info.get('name', '') or '')
+					if char.isalnum()
+				)
+				if name:
+					names.append(name)
+			except (psutil.NoSuchProcess, psutil.AccessDenied):
+				continue
+	except Exception:
+		pass
+	return tuple(names)
 
 
 class LanConnection:
@@ -175,8 +273,13 @@ class TelemetryData:
 	sock = None
 	last_packet_at = 0.0
 	game_process_cache = False
-	game_process_checked_at = 0.0
-	GAME_PROCESS_POLL_INTERVAL = 0.25
+	game_process_name = None
+	game_process_thread = None
+	game_process_stop = threading.Event()
+	# Process enumeration on Windows can briefly hold the interpreter while
+	# psutil walks every process. Keep it away from the 3-second render cadence;
+	# actual gameplay is detected immediately through the UDP telemetry packet.
+	GAME_PROCESS_POLL_INTERVAL = 10.0
 
 	infos = []
 	last_shift_light_states = []
@@ -199,31 +302,51 @@ class TelemetryData:
 		# select() supplies the wait; non-blocking recv lets us discard stale
 		# packets after a slow display write and keep only the newest telemetry.
 		TelemetryData.sock.setblocking(False)
+		TelemetryData.start_game_process_monitor()
+
+	@staticmethod
+	def start_game_process_monitor():
+		if TelemetryData.game_process_thread and TelemetryData.game_process_thread.is_alive():
+			return
+		TelemetryData.game_process_stop.clear()
+		TelemetryData.game_process_thread = threading.Thread(
+			target=TelemetryData._game_process_monitor,
+			name='game-process-monitor',
+			daemon=True,
+		)
+		TelemetryData.game_process_thread.start()
+
+	@staticmethod
+	def stop_game_process_monitor():
+		TelemetryData.game_process_stop.set()
+		thread = TelemetryData.game_process_thread
+		if thread and thread.is_alive() and threading.current_thread() is not thread:
+			thread.join(timeout=0.2)
+		TelemetryData.game_process_thread = None
+
+	@staticmethod
+	def _game_process_monitor():
+		while not TelemetryData.game_process_stop.is_set():
+			process_names = (
+				_native_windows_process_names()
+				if sys.platform == 'win32' else _fallback_process_names()
+			)
+			matched_name = next(
+				(
+					name for name in process_names
+					if any(marker in name for marker in SUPPORTED_GAME_PROCESS_MARKERS)
+				),
+				None,
+			)
+			TelemetryData.game_process_name = matched_name
+			TelemetryData.game_process_cache = matched_name is not None
+			if TelemetryData.game_process_stop.wait(TelemetryData.GAME_PROCESS_POLL_INTERVAL):
+				break
 
 	@staticmethod
 	def game_is_running():
-		"""Return whether a supported Dirt Rally process is present."""
-		now = time.monotonic()
-		if now - TelemetryData.game_process_checked_at < TelemetryData.GAME_PROCESS_POLL_INTERVAL:
-			return TelemetryData.game_process_cache
-		TelemetryData.game_process_checked_at = now
-		try:
-			for process in psutil.process_iter(['name', 'exe']):
-				try:
-					parts = [process.info.get('name', ''), process.info.get('exe', '')]
-					normalized = ''.join(
-						char.lower() for part in parts for char in str(part or '')
-						if char.isalnum()
-					)
-					if 'dirtrally2' in normalized:
-						TelemetryData.game_process_cache = True
-						return True
-				except (psutil.NoSuchProcess, psutil.AccessDenied):
-					continue
-		except Exception:
-			pass
-		TelemetryData.game_process_cache = False
-		return TelemetryData.game_process_cache
+		"""Return the latest process-monitor result without blocking the loop."""
+		return bool(TelemetryData.game_process_cache)
 
 	@staticmethod
 	def has_recent_packet():
@@ -843,6 +966,14 @@ class FakeData:
 		return FakeData.last_data
 
 
+def render_screen_saver_item(item):
+	"""Render a selected idle item without enabling global demo mode."""
+	if item == ('saver', 'demo'):
+		MiniDisplay.update_demo(FakeData.generate_fake_data())
+	else:
+		MiniDisplay.update_screen_saver(item)
+
+
 # this can become a lib in the future
 class Mcp23017Driver:
 	# positions -> 0 to 7 for the GPIOA0...GPIOA7, 8 to 15 for the GPIOB0...GPIOB7
@@ -871,10 +1002,12 @@ class Mcp23017Driver:
 	def __init__(self, smBus, address = 0x20):
 		self.bus = smBus
 		self.address = address
-		# Keep the two output bytes per instance.  Each sync_data() call writes
-		# at most one byte for GPA and one byte for GPB, only when dirty.
-		self.mem_inout = {self.GPA: 0, self.GPB: 0}
-		self.inout_dirt = {self.GPA: False, self.GPB: False}
+		# MCP23017 powers up with all pins as inputs (IODIR = 0xFF). Keep that
+		# real hardware state in memory and force the first setup() sync, otherwise
+		# selecting an output from an all-zero software buffer would look unchanged
+		# and the LEDs/gear display would remain electrically disconnected.
+		self.mem_inout = {self.GPA: 0xFF, self.GPB: 0xFF}
+		self.inout_dirt = {self.GPA: True, self.GPB: True}
 		self.mem_values = {self.GPA: 0, self.GPB: 0}
 		self.values_dirt = {self.GPA: False, self.GPB: False}
 	
@@ -1036,21 +1169,28 @@ class ShiftLightLeds:
 			Mcp23017Calls.output(pin_position, value, dont_sync=True)
 		Mcp23017Calls.sync_data()
 
-	def hello():
+	def hello(write_lock=None):
+		def write_led(pin_position, value):
+			if write_lock is None:
+				ShiftLightLeds.set_onoff(pin_position, value)
+				return
+			with write_lock:
+				ShiftLightLeds.set_onoff(pin_position, value)
+
 		for pin_position in ShiftLightLeds.SHIFTLIGHT_LEDS:
-			ShiftLightLeds.set_onoff(pin_position, True)
+			write_led(pin_position, True)
 			time.sleep(0.1)
 		
 		for _ in range(5):
-			ShiftLightLeds.set_onoff(ShiftLightLeds.RED_LED_2, False)
+			write_led(ShiftLightLeds.RED_LED_2, False)
 			time.sleep(0.06)
-			ShiftLightLeds.set_onoff(ShiftLightLeds.RED_LED_2, True)
+			write_led(ShiftLightLeds.RED_LED_2, True)
 			time.sleep(0.04)
 		
 		time.sleep(0.5)
 
 		for pin_position in reversed(ShiftLightLeds.SHIFTLIGHT_LEDS):
-			ShiftLightLeds.set_onoff(pin_position, False)
+			write_led(pin_position, False)
 			time.sleep(0.1)
 
 
@@ -1160,14 +1300,55 @@ class Display7Segments:
 			Display7Segments.set_segment(segment, True, dont_sync=True)
 		Mcp23017Calls.sync_data()
 
-	def hello():
+	def hello(write_lock=None):
 		for gear in range(-1, 10):
-			Display7Segments.set_gear(gear)
+			if write_lock is None:
+				Display7Segments.set_gear(gear)
+			else:
+				with write_lock:
+					Display7Segments.set_gear(gear)
 			time.sleep(0.15)
-		Display7Segments.set_gear()
+		if write_lock is None:
+			Display7Segments.set_gear()
+		else:
+			with write_lock:
+				Display7Segments.set_gear()
 
 
-def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
+def run_startup_animation():
+	"""Run LEDs and gear animation together with serialized I²C transactions."""
+	started_at = time.monotonic()
+	# Keep both timelines concurrent, but never let two CH341 transactions
+	# overlap. This avoids corrupting MCP23017 writes while preserving the
+	# original simultaneous visual animation.
+	write_lock = threading.Lock()
+	threads = (
+		threading.Thread(target=ShiftLightLeds.hello, args=(write_lock,), name='shift-startup'),
+		threading.Thread(target=Display7Segments.hello, args=(write_lock,), name='gear-startup'),
+	)
+	for thread in threads:
+		thread.start()
+	for thread in threads:
+		thread.join()
+	# Preserve the old minimum startup pause when the animation finishes sooner.
+	remaining = INITIAL_SLEEP - (time.monotonic() - started_at)
+	if remaining > 0:
+		time.sleep(remaining)
+
+
+def apply_runtime_setting(name, value):
+	"""Apply a UI setting to this running telemetry namespace."""
+	globals()[name] = value
+	if name == 'I2C_SPEED' and USING_CH341:
+		bus = Mcp23017Calls.bus
+		try:
+			if bus is not None and getattr(bus, 'dll', None) is not None:
+				bus.dll.CH341SetStream(bus.device_index, int(value))
+		except Exception as exc:
+			print('I2C speed update skipped:', exc)
+
+
+def main(use_curses=True, on_update=None, on_status=None, stop_event=None, run_event=None):
 	if use_curses and curses is None:
 		raise RuntimeError('O modo de terminal requer curses; use a interface Windows sem curses.')
 	TelemetryData.setup()
@@ -1184,16 +1365,14 @@ def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
 		# The telemetry/curses panel and shift LEDs can still run if the
 		# optional SSD1306 is unplugged or its I2C write fails.
 		print('SSD1306 disabled:', exc)
-	threading.Thread(target=ShiftLightLeds.hello).start()
-	threading.Thread(target=Display7Segments.hello).start()
-
-	time.sleep(INITIAL_SLEEP)
+	run_startup_animation()
 	
 	if use_curses:
 		WindowDraw.setup()
 		WindowDraw.draw_interface()
 	last_gear = None
 	last_max_rpm = None
+	last_shift_config = None
 	last_max_speed = 0
 	best_lap_time = 0.00
 	last_lap_time = 0.00
@@ -1209,6 +1388,15 @@ def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
 	media_beat_started_at = None
 	media_beat_last_serial = 0
 	media_beat_song_key = None
+	idle_no_media_since = None
+	idle_item_changed_at = 0.0
+	idle_item = None
+	idle_items = []
+	idle_item_scan_at = 0.0
+	media_activity_state = False
+	media_activity_candidate = False
+	media_activity_candidate_since = 0.0
+	last_reported_status = None
 	if MEDIA_MODE_ENABLED and not SIMULATED_DATA:
 		media_provider = MediaProvider(
 			poll_interval=MEDIA_POLL_INTERVAL,
@@ -1216,7 +1404,7 @@ def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
 			pear_token=PEAR_MEDIA_TOKEN,
 		)
 		media_provider.start()
-		if MEDIA_AUDIO_EQ_ENABLED:
+		if MEDIA_AUDIO_EQ_ENABLED or MEDIA_SCREEN_SAVER_ENABLED:
 			audio_meter = WindowsAudioMeter(block_size=MEDIA_AUDIO_BLOCK_SIZE)
 			audio_meter.start()
 
@@ -1231,56 +1419,150 @@ def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
 		# A supported game has priority over media.  The UDP timestamp also keeps
 		# the panel in telemetry mode during the few moments before the process
 		# name becomes visible to psutil.
-		game_open = (
-			SIMULATED_DATA or
-			TelemetryData.game_is_running() or
-			TelemetryData.has_recent_packet()
-		)
+		recent_packet = TelemetryData.has_recent_packet()
+		game_open = SIMULATED_DATA or recent_packet or TelemetryData.game_is_running()
+		telemetry_connected = SIMULATED_DATA or recent_packet
+		status_key = (telemetry_connected, game_open, display_online)
+		if on_status is not None and status_key != last_reported_status:
+			try:
+				on_status({
+					'telemetry_connected': telemetry_connected,
+					'game_open': game_open,
+					'panel_online': display_online,
+				})
+			except Exception:
+				pass
+			last_reported_status = status_key
 		if audio_meter is not None:
 			audio_meter.set_active(not game_open)
 		if not game_open:
 			media = media_provider.latest if media_provider is not None else None
+			# A Windows media session can remain available while paused.  For the
+			# idle-photo rule, only a track that is actually playing counts as
+			# activity; a paused session must eventually show the photo carousel.
+			media_playing = media.get('playing') if media else None
+			raw_media_active = bool(
+				media and media.get('available') and media_playing is not False
+			)
+			# The media API can lag behind the actual player. The newest WASAPI
+			# block is already available and is enough to prevent photos from
+			# replacing a song that is audibly playing.
+			audio_active = bool(audio_meter is not None and audio_meter.output_active)
+			raw_media_active = raw_media_active or audio_active
+			if raw_media_active != media_activity_candidate:
+				media_activity_candidate = raw_media_active
+				media_activity_candidate_since = time.monotonic()
+			elif media_activity_state != raw_media_active and (
+				time.monotonic() - media_activity_candidate_since >= MEDIA_ACTIVITY_DEBOUNCE_SECONDS
+			):
+				media_activity_state = raw_media_active
+			media_active = media_activity_state
 			if audio_meter is not None:
 				media_song_key = None
 				if media and media.get('available'):
 					media_song_key = (
-						media.get('title', ''), media.get('artist', ''), media.get('album', '')
+						media.get('video_id') or media.get('title', ''),
+						media.get('artist', ''),
 					)
 				if media_song_key != media_beat_song_key:
 					audio_meter.reset_dynamics()
 					media_beat_song_key = media_song_key
 			if MEDIA_BEAT_LEDS_ENABLED and audio_meter is not None:
-				beat_serial = audio_meter.beat_serial
-				if beat_serial != media_beat_last_serial:
-					media_beat_last_serial = beat_serial
-					media_beat_started_at = time.monotonic()
-				if media_beat_started_at is None:
-					led_count = 0
-				else:
-					elapsed = time.monotonic() - media_beat_started_at
-					if elapsed >= MEDIA_BEAT_LED_SEQUENCE_SECONDS:
-						led_count = 0
-						media_beat_started_at = None
-					else:
-						step_time = MEDIA_BEAT_LED_SEQUENCE_SECONDS / ShiftLightLeds.SHIFTLIGHT_LEDS_SIZE
-
-						led_count = min(ShiftLightLeds.SHIFTLIGHT_LEDS_SIZE, int(elapsed / step_time) + 1)
+				led_level = audio_meter.beat_led_level
+				led_count = min(
+					ShiftLightLeds.SHIFTLIGHT_LEDS_SIZE,
+					int(led_level * ShiftLightLeds.SHIFTLIGHT_LEDS_SIZE + 0.5),
+				)
 				ShiftLightLeds.set_media_led_count(led_count)
 			else:
 				ShiftLightLeds.set_media_led_count(0)
 			if display_online:
-				media = media_provider.latest if media_provider is not None else None
-				audio_levels = audio_meter.levels if audio_meter is not None else None
-				MiniDisplay.update_media(media or {'available': False}, audio_levels=audio_levels)
-				flush_result = MiniDisplay.flush(max_bytes=160, max_runs=12, time_budget_ms=4.0)
-				if flush_result.get('error'):
-					print('SSD1306 write skipped:', flush_result['error'])
+				audio_levels = (
+					audio_meter.levels
+					if audio_meter is not None and MEDIA_AUDIO_EQ_ENABLED else None
+				)
+				now = time.monotonic()
+				if media_active:
+					# A new media session always takes priority over the idle photo
+					# carousel and starts a fresh idle timer when it ends.
+					idle_no_media_since = None
+					idle_item_changed_at = 0.0
+					idle_item = None
+					idle_items = []
+					idle_item_scan_at = 0.0
+					MiniDisplay.update_media(media, audio_levels=audio_levels)
+				else:
+					if idle_no_media_since is None:
+						idle_no_media_since = now
+					idle_seconds = now - idle_no_media_since
+					screen_saver_interval = max(0.5, float(MEDIA_SCREEN_SAVER_INTERVAL_SECONDS))
+					screen_saver_due = (
+						idle_item is None or
+						now - idle_item_changed_at >= screen_saver_interval
+					)
+					# If the current item was unchecked in the dashboard, discard it
+					# immediately instead of waiting for the old interval to expire.
+					if (
+						idle_item is not None and
+						MEDIA_SCREEN_SAVER_ITEMS is not None and
+						not MEDIA_SCREEN_SAVER_ITEMS.get(
+							MiniDisplay.screen_saver_item_id(idle_item), False
+						)
+					):
+						idle_item = None
+						idle_item_changed_at = 0.0
+						idle_items = []
+						idle_item_scan_at = 0.0
+						screen_saver_due = True
+					if (
+						MEDIA_SCREEN_SAVER_ENABLED and
+						idle_seconds >= max(0.0, float(MEDIA_SCREEN_SAVER_DELAY_SECONDS)) and
+						screen_saver_due
+					):
+						# Directory scanning happens only when a new item is due,
+						# never on every media-loop iteration.
+						if now - idle_item_scan_at >= 2.0:
+							idle_items = MiniDisplay.screen_saver_items(MEDIA_SCREEN_SAVER_ITEMS)
+							idle_item_scan_at = now
+						selected_item = MiniDisplay.random_screen_saver_item(
+							idle_items, previous=idle_item
+						)
+						if selected_item is not None:
+							render_screen_saver_item(selected_item)
+							idle_item = selected_item
+							idle_item_changed_at = now
+						else:
+							# This should only happen if the screen-saver list is disabled.
+							MiniDisplay.update_media({'available': False}, audio_levels=None)
+					elif idle_item is None:
+						# This also clears a previous dashboard/media frame once when
+						# the idle countdown begins.
+						MiniDisplay.update_media({'available': False}, audio_levels=None)
+					else:
+						render_screen_saver_item(idle_item)
+				if MiniDisplay.pending_bytes():
+					if MiniDisplay.mode == 'screen_saver':
+						# Screen savers favor a complete frame over throughput. Finish
+						# this transfer before the next animation frame is generated.
+						flush_result = MiniDisplay.flush_screen_saver_frame()
+					else:
+						flush_result = MiniDisplay.flush(max_bytes=160, max_runs=12, time_budget_ms=4.0)
+					if flush_result.get('error'):
+						print('SSD1306 write skipped:', flush_result['error'])
 			continue
 
 		# Media LEDs must never remain active when telemetry has priority.
 		media_beat_started_at = None
 		media_beat_last_serial = audio_meter.beat_serial if audio_meter is not None else 0
 		media_beat_song_key = None
+		idle_no_media_since = None
+		idle_item_changed_at = 0.0
+		idle_item = None
+		idle_items = []
+		idle_item_scan_at = 0.0
+		media_activity_state = False
+		media_activity_candidate = False
+		media_activity_candidate_since = 0.0
 		ShiftLightLeds.set_media_led_count(0)
 		if display_online:
 			MiniDisplay.enter_dashboard()
@@ -1337,13 +1619,19 @@ def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
 			last_max_rpm = infos['max_rpm']
 			last_lap_time = 0
 			Display7Segments.set_gear()
-			telemetry.recalculate_values()
 			if infos['max_rpm'] != 0:
 				last_max_speed = 0
 				if display_online:
 					MiniDisplay.set_max_speed(0, reset=True)
 				best_lap_time = 0.00
 				last_completed_laps = 0
+
+		shift_config = (
+			infos['max_rpm'], HIGH_RPM_PERCENTAGE, HIGH_RPM_PERCENTAGE_STEPS
+		)
+		if shift_config != last_shift_config:
+			telemetry.recalculate_values()
+			last_shift_config = shift_config
 
 		telemetry.shift_light()
 		if use_curses:
@@ -1403,7 +1691,11 @@ def main(use_curses=True, on_update=None, stop_event=None, run_event=None):
 			try:
 				# update() only changes the local framebuffer.  flush() is bounded,
 				# so a slow CH341 can never accumulate an unbounded write queue.
-				MiniDisplay.update(infos)
+				MiniDisplay.update(
+					infos,
+					high_rpm_percentage=HIGH_RPM_PERCENTAGE,
+					high_rpm_percentage_steps=HIGH_RPM_PERCENTAGE_STEPS,
+				)
 				flush_result = MiniDisplay.flush(max_bytes=160, max_runs=12, time_budget_ms=4.0)
 				if flush_result.get('error'):
 					print('SSD1306 write skipped:', flush_result['error'])
@@ -1438,6 +1730,7 @@ def clear_mini_display():
 
 def shutdown_hardware():
 	# Cleanup is safe even when setup only partially completed.
+	TelemetryData.stop_game_process_monitor()
 	for cleanup in (
 		ShiftLightLeds.clear_output,
 		Display7Segments.clear_output,
@@ -1461,8 +1754,13 @@ def exit_gracefully(*args):
 	raise SystemExit(0)
 
 
-def doom_main():
+def doom_main(frame_callback=None, stop_event=None, command_queue=None):
 	"""Run the WAD-backed Doom adapter, with the tiny raycaster as fallback."""
+	# Doom is intentionally loaded only for the explicit --doom mode. The
+	# normal telemetry/UI process must not initialize pygame or the WAD engine.
+	from doom_mode import DoomMode
+	from doom_wad_mode import run_wad_mode
+
 	print(f'DOOM OLED mode | CH341 I2C speed: 0x{I2C_SPEED:02X}')
 	Mcp23017Calls.setup()
 	ShiftLightLeds.setup()
@@ -1472,7 +1770,13 @@ def doom_main():
 		# Doom changes most of the framebuffer every frame. Use the same large
 		# chunks already proven during the OLED's initial full refresh.
 		MiniDisplay.ssd.DATA_CHUNK = MiniDisplay.ssd.FULL_DATA_CHUNK
-		if not run_wad_mode(MiniDisplay.ssd, MiniDisplay.flush):
+		if not run_wad_mode(
+			MiniDisplay.ssd,
+			MiniDisplay.flush,
+			frame_callback=frame_callback,
+			stop_event=stop_event,
+			command_queue=command_queue,
+		):
 			print('DOOM: usando o raycaster interno como fallback')
 			DoomMode(MiniDisplay.ssd, MiniDisplay.flush).run()
 	finally:
@@ -1483,5 +1787,11 @@ if __name__ == '__main__':
 		signal.signal(sig, exit_gracefully)
 	if DOOM_MODE:
 		doom_main()
-	else:
+	elif '--terminal' in sys.argv:
+		# Keep the original curses/text mode available explicitly.
 		main()
+	else:
+		# The telemetry engine remains the source of truth. dashboard.py only
+		# observes its callbacks and must not create a second UDP reader.
+		from dashboard import main as dashboard_main
+		dashboard_main()

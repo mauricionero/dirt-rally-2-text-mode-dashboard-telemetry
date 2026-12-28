@@ -27,7 +27,14 @@ and look for the udp tag and enable it, also change extradata to 3
 
 RUNNING: 
 ```
-python3 telemetry_read.py
+python .\telemetry_read
+```
+
+By default this opens the compact Windows UI. The UI observes the same
+`telemetry_read` process that updates the physical panel. To use the original
+terminal/curses view explicitly:
+```powershell
+python .\telemetry_read --terminal
 ```
 
 OLED game mode (loads the first playable `.wad` found in `wad`):

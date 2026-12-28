@@ -10,11 +10,14 @@ from __future__ import annotations
 import sys
 import time
 import math
+import queue
+import re
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parent
-DUUM_ROOT = ROOT / 'vendor' / 'duum'
+RESOURCE_ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else RESOURCE_ROOT
+DUUM_ROOT = RESOURCE_ROOT / 'vendor' / 'duum'
 if str(DUUM_ROOT) not in sys.path:
     sys.path.insert(0, str(DUUM_ROOT))
 
@@ -61,6 +64,13 @@ DOOM_IMAGE_BRIGHTNESS_DEFAULT = 100
 DOOM_IMAGE_BRIGHTNESS_STEP = 5
 DOOM_IMAGE_BRIGHTNESS_MIN = 50
 DOOM_IMAGE_BRIGHTNESS_MAX = 200
+# SSD1306 hardware contrast/current control. This is separate from the game
+# gamma-like threshold above: gamma changes which pixels become 1-bit, while
+# contrast changes the panel's physical luminance.
+DOOM_DISPLAY_BRIGHTNESS_DEFAULT = 0x60
+DOOM_DISPLAY_BRIGHTNESS_STEP = 0x08
+DOOM_DISPLAY_BRIGHTNESS_MIN = 0x00
+DOOM_DISPLAY_BRIGHTNESS_MAX = 0x7F
 FRAME_SLEEP = 0.001
 
 # G923/SDL mapping. If a particular Windows driver exposes another axis or
@@ -74,7 +84,9 @@ DOOM_WHEEL_BRAKE_AXIS = 2
 DOOM_WHEEL_ACCELERATOR_INVERT = True
 DOOM_WHEEL_BRAKE_INVERT = True
 DOOM_WHEEL_STEERING_INVERT = False
-DOOM_WHEEL_STEERING_DEADZONE = 0.04
+# Keep only a tiny electrical/calibration deadzone so the first degrees of
+# steering remain useful for precise movement.
+DOOM_WHEEL_STEERING_DEADZONE = 0.01
 DOOM_WHEEL_STEERING_SATURATION = 0.20  # approx. 90 degrees from centre
 DOOM_WHEEL_PEDAL_DEADZONE = 0.03
 # Natural car-like behavior: wheel left/right changes are inverted in reverse.
@@ -385,11 +397,14 @@ def draw_status(pixels, app):
 class DoomWadMode:
     """Run a real WAD through Duum and flush only the OLED framebuffer."""
 
-    def __init__(self, display, flush, wad_path, level):
+    def __init__(self, display, flush, wad_path, level, frame_callback=None, stop_event=None, command_queue=None):
         self.display = display
         self.flush = flush
         self.wad_path = wad_path
         self.level = level
+        self.frame_callback = frame_callback
+        self.stop_event = stop_event
+        self.command_queue = command_queue
         self.input = WindowsConsoleInput()
         self.wheel = G923Input(
             name_hint=DOOM_WHEEL_NAME,
@@ -416,24 +431,131 @@ class DoomWadMode:
         ) if DOOM_WHEEL_ENABLED else None
         self.running = True
         self.image_brightness = DOOM_IMAGE_BRIGHTNESS_DEFAULT
+        self.display_brightness = DOOM_DISPLAY_BRIGHTNESS_DEFAULT
+        self.cheat_buffer = ''
+
+    def _adjust_gamma(self, delta):
+        self.image_brightness = max(
+            DOOM_IMAGE_BRIGHTNESS_MIN,
+            min(DOOM_IMAGE_BRIGHTNESS_MAX, self.image_brightness + int(delta)),
+        )
+        print(f'DOOM gamma: {self.image_brightness}%')
+
+    def _adjust_display_brightness(self, delta):
+        self.display_brightness = max(
+            DOOM_DISPLAY_BRIGHTNESS_MIN,
+            min(DOOM_DISPLAY_BRIGHTNESS_MAX, self.display_brightness + int(delta)),
+        )
+        try:
+            self.display.set_contrast(self.display_brightness)
+        except Exception as exc:
+            print(f'DOOM display brightness: {exc}')
+        else:
+            print(f'DOOM display brightness: {self.display_brightness}/127')
+
+    def _process_commands(self):
+        if self.command_queue is None:
+            return
+        while True:
+            try:
+                command, value = self.command_queue.get_nowait()
+            except queue.Empty:
+                return
+            if command == 'gamma':
+                self._adjust_gamma(value)
+            elif command == 'display_brightness':
+                self._adjust_display_brightness(value)
+
+    def _apply_cheat(self, app, code):
+        if code == 'iddqd':
+            app.god_mode = not getattr(app, 'god_mode', False)
+            app.msgset('GOD MODE ' + ('ON' if app.god_mode else 'OFF'))
+        elif code in ('idclip', 'idspispopd'):
+            app.no_clip = not getattr(app, 'no_clip', False)
+            app.msgset('NO CLIP ' + ('ON' if app.no_clip else 'OFF'))
+        elif code in ('idfa', 'idkfa'):
+            for weapon in range(2, 7):
+                app.owned[weapon] = 1
+            for ammo in range(1, len(app.ammo)):
+                app.ammo[ammo] = app.maxammo[ammo]
+            if code == 'idkfa':
+                app.owned[1] = 1
+                app.chainsaw = True
+                app.chainsaw_active = True
+                app.keys = 1 | 2 | 4
+                app.msgset('ALL WEAPONS, AMMO AND KEYS')
+            else:
+                app.msgset('ALL WEAPONS AND AMMO')
+            app.hud_key = None
+        elif code == 'idchoppers':
+            app.owned[1] = 1
+            app.chainsaw = True
+            app.chainsaw_active = True
+            app.weapon = 1
+            app.msgset('CHAINSAW')
+        elif code == 'idbeholdv':
+            app.invuln_until = app.now + 60.0
+            app.msgset('INVULNERABILITY')
+        elif code == 'idbeholds':
+            app.berserk = True
+            app.health = max(app.health, 100)
+            app.msgset('BERSERK')
+        elif code == 'idbeholdr':
+            app.suit_until = app.now + 60.0
+            app.msgset('RADIATION SUIT')
+        elif code == 'idbeholdi':
+            app.invis_until = app.now + 60.0
+            for thing in getattr(app, 'things_live', ()):
+                if len(thing) > 10 and thing[10] in (1, 2, 3):
+                    thing[10] = 0
+            app.msgset('PARTIAL INVISIBILITY')
+        elif code in ('idbeholda', 'idbeholdl', 'iddt'):
+            app.msgset('CHEAT NOT AVAILABLE IN THIS RENDERER')
+        elif code == 'idmypos':
+            app.msgset(f'X{int(app.px)} Y{int(app.py)} A{int(math.degrees(app.pa)) % 360}')
+
+    def _handle_cheat_input(self, app, event):
+        if not isinstance(event, tuple) or not event:
+            return
+        uni = event[0]
+        if not isinstance(uni, int) or not (48 <= uni <= 122):
+            return
+        char = chr(uni).lower()
+        if not (char.isalnum()):
+            return
+        self.cheat_buffer = (self.cheat_buffer + char)[-24:]
+        match = re.search(r'idclev([0-9]{2})$', self.cheat_buffer)
+        if match:
+            requested = match.group(1)
+            candidates = (f'MAP{requested}', f'E{requested[0]}M{requested[1]}')
+            level = next((item for item in candidates if item in getattr(engine, 'EP_ORDER', ())), None)
+            if level is None:
+                app.msgset(f'LEVEL {requested} NOT FOUND')
+            else:
+                app.load_level(level)
+                app.msgset(f'WARPED TO {level}')
+            self.cheat_buffer = ''
+            return
+        for code in (
+            'iddqd', 'idkfa', 'idfa', 'idclip', 'idspispopd', 'idchoppers',
+            'idbeholdv', 'idbeholds', 'idbeholdr', 'idbeholdi', 'idbeholda',
+            'idbeholdl', 'iddt', 'idmypos',
+        ):
+            if self.cheat_buffer.endswith(code):
+                self._apply_cheat(app, code)
+                self.cheat_buffer = ''
+                return
 
     def _adjust_image_brightness(self, event):
         if not isinstance(event, tuple) or len(event) != 3:
             return False
         uni = event[0]
         if uni in (ord('-'), ord('_')):
-            self.image_brightness = max(
-                DOOM_IMAGE_BRIGHTNESS_MIN,
-                self.image_brightness - DOOM_IMAGE_BRIGHTNESS_STEP,
-            )
+            self._adjust_gamma(-DOOM_IMAGE_BRIGHTNESS_STEP)
         elif uni in (ord('='), ord('+')):
-            self.image_brightness = min(
-                DOOM_IMAGE_BRIGHTNESS_MAX,
-                self.image_brightness + DOOM_IMAGE_BRIGHTNESS_STEP,
-            )
+            self._adjust_gamma(DOOM_IMAGE_BRIGHTNESS_STEP)
         else:
             return False
-        print(f'DOOM image brightness: {self.image_brightness}%')
         return True
 
     def _flush_frame(self):
@@ -505,7 +627,10 @@ class DoomWadMode:
         render_pending = True
         render_interval = 1.0 / DOOM_RENDER_FPS
         try:
-            while self.running and not app.quit:
+            while self.running and not app.quit and not (
+                self.stop_event is not None and self.stop_event.is_set()
+            ):
+                self._process_commands()
                 mask, one_shots, mouse_dx = self.input.poll_state()
                 mask |= self.input.next_mouse_turn_mask(mouse_dx)
                 if self.wheel is not None:
@@ -542,6 +667,7 @@ class DoomWadMode:
                         self.running = False
                         continue
                     self._adjust_image_brightness(event)
+                    self._handle_cheat_input(app, event)
                     # Forward every key event as well as the live bitmap. The
                     # engine now ignores its typematic fallback whenever the
                     # host provides real key-down/key-up state, so WASD stays
@@ -565,6 +691,17 @@ class DoomWadMode:
                             time.sleep(FRAME_SLEEP)
                             continue
                     app.draw(canvas)
+                    if self.frame_callback is not None:
+                        try:
+                            self.frame_callback(
+                                SCREEN_WIDTH,
+                                SCREEN_HEIGHT,
+                                bytes(canvas.buf),
+                            )
+                        except Exception:
+                            # The display must keep running even if the optional
+                            # Windows preview disappears or is being closed.
+                            pass
                     pixels = canvas_to_pixels(canvas, self.image_brightness)
                     draw_status(pixels, app)
                     _draw_oled_menu(pixels, app)
@@ -589,10 +726,18 @@ class DoomWadMode:
         return True
 
 
-def run_wad_mode(display, flush):
+def run_wad_mode(display, flush, frame_callback=None, stop_event=None, command_queue=None):
     path, level, error = find_wad()
     if path is None:
         print(f'DOOM WAD: {error}')
         return False
-    return DoomWadMode(display, flush, path, level).run()
+    return DoomWadMode(
+        display,
+        flush,
+        path,
+        level,
+        frame_callback=frame_callback,
+        stop_event=stop_event,
+        command_queue=command_queue,
+    ).run()
 

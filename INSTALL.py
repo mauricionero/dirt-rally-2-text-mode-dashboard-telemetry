@@ -4,7 +4,7 @@ Run this file from the project folder with:
 
     python INSTALL.py
 
-The generated executable is written to ``NRS-Rally-Dashboard.exe`` in the project root.
+    The generated executable is written to ``NRS-Rally_dashboard.exe`` in the project root.
 """
 
 import importlib.util
@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / 'assets'
 SOURCE_LOGO = ASSETS / 'icon.png'
 ICON = ASSETS / 'logo.ico'
-OUTPUT = ROOT / 'NRS-Rally-Dashboard.exe'
+OUTPUT = ROOT / 'NRS-Rally_dashboard.exe'
+PHOTO_ALBUM = ROOT / 'photo-album'
 
 
 def ensure_build_dependencies():
@@ -29,6 +30,7 @@ def ensure_build_dependencies():
 		'numpy': 'numpy',
 		'soundcard': 'soundcard',
 		'pygame': 'pygame',
+		'pystray': 'pystray',
 	}
 	missing = [package for module, package in packages.items() if importlib.util.find_spec(module) is None]
 	if not missing:
@@ -63,6 +65,12 @@ def create_icon():
 		)
 
 
+def prepare_user_directories():
+	"""Create folders that are intentionally kept outside the one-file bundle."""
+	PHOTO_ALBUM.mkdir(exist_ok=True)
+	(ROOT / 'cache').mkdir(exist_ok=True)
+
+
 def build_executable():
 	create_icon()
 	command = [
@@ -74,17 +82,19 @@ def build_executable():
 		'--onefile',
 		'--windowed',
 		'--name',
-		'NRS-Rally-Dashboard',
+		'NRS-Rally_dashboard',
 		'--icon',
 		str(ICON),
 		'--distpath',
 		str(ROOT),
 		'--add-data',
-		f'{ICON};.',
+		f'{ASSETS};assets',
 		'--add-data',
 		f'{ROOT / "telemetry_read"};.',
 		'--hidden-import',
 		'mini_display',
+		'--hidden-import',
+		'screen_savers',
 		'--hidden-import',
 		'ssd1306',
 		'--hidden-import',
@@ -120,6 +130,10 @@ def build_executable():
 		'--hidden-import',
 		'pygame',
 		'--hidden-import',
+		'pystray',
+		'--hidden-import',
+		'pystray._win32',
+		'--hidden-import',
 		'winsdk.windows.media.control',
 		'--hidden-import',
 		'winsdk.windows.storage.streams',
@@ -129,13 +143,14 @@ def build_executable():
 		'winrt.windows.storage.streams',
 		str(ROOT / 'dashboard.py'),
 	]
-	print('Building NRS-Rally-Dashboard.exe...')
+	print('Building NRS-Rally_dashboard.exe...')
 	subprocess.run(command, cwd=ROOT, check=True)
 	print(f'Created {OUTPUT}')
 
 
 def main():
 	ensure_build_dependencies()
+	prepare_user_directories()
 	build_executable()
 
 

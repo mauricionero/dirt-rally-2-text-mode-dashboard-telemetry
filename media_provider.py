@@ -47,6 +47,8 @@ class MediaProvider:
 		self.pear_token = str(pear_token or '')
 		self.pear_cover_url = None
 		self.pear_cover = None
+		self._metadata_track_key = None
+		self._known_album = ''
 		self.latest = None
 		self.last_error = None
 		self.stop_event = threading.Event()
@@ -74,6 +76,22 @@ class MediaProvider:
 		if isinstance(value, str):
 			return value.strip().lower() in ('1', 'true', 'yes', 'on', 'playing')
 		return bool(value)
+
+	def _stabilize_media_metadata(self, media):
+		"""Keep late/incomplete API responses from making the OLED flicker."""
+		if not media or not media.get('available'):
+			return media
+		track_key = media.get('video_id') or (
+			media.get('title', ''), media.get('artist', '')
+		)
+		if track_key != self._metadata_track_key:
+			self._metadata_track_key = track_key
+			self._known_album = ''
+		if media.get('album'):
+			self._known_album = str(media['album'])
+		elif self._known_album:
+			media['album'] = self._known_album
+		return media
 
 	def _pear_url_for(self, source_url, action):
 		marker = '/api/v1/'
@@ -162,8 +180,33 @@ class MediaProvider:
 
 	async def _read_current_media(self):
 		pear_media = self._read_pear_media()
-		if pear_media is not None:
-			return pear_media
+		if pear_media is None:
+			return await self._read_winrt_media()
+		if pear_media.get('album'):
+			return self._stabilize_media_metadata(pear_media)
+
+		# YouTube Music Desktop can omit the album while its fullscreen player is
+		# active. Ask Windows for the same current track only in that case, then
+		# merge the missing fields back into the Pear response.
+		winrt_media = await self._read_winrt_media()
+		if winrt_media and winrt_media.get('available'):
+			pear_video_id = pear_media.get('video_id')
+			winrt_video_id = winrt_media.get('video_id')
+			same_title_artist = (
+				pear_media.get('title', '').strip().casefold() ==
+				winrt_media.get('title', '').strip().casefold() and
+				pear_media.get('artist', '').strip().casefold() ==
+				winrt_media.get('artist', '').strip().casefold()
+			)
+			if (
+				pear_video_id and winrt_video_id and pear_video_id == winrt_video_id
+			) or same_title_artist:
+				for key in ('album', 'cover', 'duration', 'elapsed'):
+					if pear_media.get(key) in (None, '') and winrt_media.get(key) not in (None, ''):
+						pear_media[key] = winrt_media[key]
+		return self._stabilize_media_metadata(pear_media)
+
+	async def _read_winrt_media(self):
 		if not MEDIA_API_AVAILABLE:
 			return {'available': False, 'reason': 'winsdk ausente'}
 
@@ -188,27 +231,46 @@ class MediaProvider:
 		playback = session.get_playback_info()
 		status = getattr(playback, 'playback_status', None)
 		thumbnail = await self._read_thumbnail(properties.thumbnail)
-		return {
+		album = next(
+			(
+				getattr(properties, name, None)
+				for name in ('album_title', 'album', 'album_name', 'collection_name')
+				if getattr(properties, name, None) not in (None, '')
+			),
+			'',
+		)
+		return self._stabilize_media_metadata({
 			'available': True,
 			'title': str(getattr(properties, 'title', '') or ''),
 			'artist': str(getattr(properties, 'artist', '') or ''),
-			'album': str(getattr(properties, 'album_title', '') or ''),
+			'album': str(album or ''),
 			'app': str(getattr(session, 'source_app_user_model_id', '') or ''),
 			'playing': str(status).upper().endswith('PLAYING'),
 			'cover': thumbnail,
-		}
+		})
 
 	def _read_pear_media(self):
 		"""Read Pear Desktop's optional localhost API without WinRT permissions."""
+		best_media = None
 		for url in self.pear_urls:
 			try:
 				payload = json.loads(self._pear_request(url).decode('utf-8'))
 				media = self._normalize_pear_media(payload)
 				if media is not None:
-					return media
+					if best_media is None:
+						best_media = media
+					# The v2 state endpoint can initially omit the album while
+					# the legacy track endpoint already has it. Keep trying the
+					# remaining configured endpoints in that case.
+					if media.get('album'):
+						if best_media is not media:
+							for key, value in best_media.items():
+								if media.get(key) in (None, '') and value not in (None, ''):
+									media[key] = value
+						return media
 			except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
 				continue
-		return None
+		return best_media
 
 	def _normalize_pear_media(self, payload):
 		if not isinstance(payload, dict):
@@ -217,15 +279,47 @@ class MediaProvider:
 		# {"player": {...}, "track": {...}}. Newer Pear API versions return
 		# the track fields at the top level. Normalize both shapes here so the
 		# display code stays independent of the media source.
-		track = payload.get('track') if isinstance(payload.get('track'), dict) else payload
 		player = payload.get('player') if isinstance(payload.get('player'), dict) else payload
+		track_sources = []
+		# Legacy responses use ``track``; v2 responses use ``video``. If both
+		# are present, merge them field by field instead of letting an incomplete
+		# video object hide the complete legacy track metadata.
+		for track_key in ('track', 'video', 'song', 'currentSong', 'current_song', 'media'):
+			candidate = payload.get(track_key)
+			if isinstance(candidate, dict):
+				track_sources.append(candidate)
+		if isinstance(player.get('track'), dict) and player['track'] not in track_sources:
+			track_sources.append(player['track'])
+		if isinstance(player.get('song'), dict) and player['song'] not in track_sources:
+			track_sources.append(player['song'])
+		if not track_sources:
+			track_sources.append(payload)
+		track = track_sources[0]
 		get_value = lambda source, *keys: next(
 			(source.get(key) for key in keys if source.get(key) not in (None, '')),
 			None,
+		) if isinstance(source, dict) else None
+
+		def text_value(value, *nested_keys):
+			"""Extract text from either a scalar or Pear's nested metadata object."""
+			if isinstance(value, dict):
+				value = get_value(value, *nested_keys, 'title', 'name', 'value')
+			return str(value or '')
+
+		def source_value(*keys):
+			for source in track_sources:
+				value = get_value(source, *keys)
+				if value not in (None, ''):
+					return value
+			return None
+
+		title = text_value(source_value('title', 'songTitle', 'name'))
+		artist = text_value(source_value('artist', 'author', 'artistName'))
+		album_value = source_value(
+			'album', 'albumTitle', 'album_title', 'albumName', 'album_name',
+			'collection', 'collectionName', 'collection_name',
 		)
-		title = str(get_value(track, 'title', 'songTitle', 'name') or '')
-		artist = str(get_value(track, 'artist', 'author', 'artistName') or '')
-		album = str(get_value(track, 'album', 'albumTitle') or '')
+		album = text_value(album_value)
 		if not title and not artist:
 			return None
 
@@ -235,6 +329,14 @@ class MediaProvider:
 		playing = get_value(player, 'isPlaying', 'playing')
 		if playing is None:
 			playing = get_value(payload, 'isPlaying', 'playing')
+		if paused is None and playing is None:
+			# Companion Server v2 uses numeric player.trackState:
+			# 0=paused, 1=playing, 2=buffering, -1=unknown.
+			track_state = get_value(player, 'trackState', 'track_state')
+			if track_state is None:
+				track_state = get_value(payload, 'trackState', 'track_state')
+			if track_state is not None:
+				playing = str(track_state).strip().lower() in ('1', '2', 'playing', 'buffering')
 		# Pear's paused flag is the most direct state. Handle string values too;
 		# bool('false') would incorrectly report the player as active forever.
 		if paused is not None:
@@ -242,7 +344,20 @@ class MediaProvider:
 		elif playing is not None:
 			playing = self._as_bool(playing)
 
-		cover_url = get_value(track, 'cover', 'imageSrc', 'imageUrl', 'thumbnail', 'thumbnailUrl', 'artworkUrl')
+		cover_url = source_value('cover', 'imageSrc', 'imageUrl', 'thumbnail', 'thumbnailUrl', 'artworkUrl')
+		if not cover_url:
+			for source in track_sources:
+				thumbnails = get_value(source, 'thumbnails', 'artwork', 'artworks')
+				if isinstance(thumbnails, list):
+					for thumbnail in thumbnails:
+						if isinstance(thumbnail, dict):
+							cover_url = get_value(thumbnail, 'url', 'src', 'imageUrl')
+							if cover_url:
+								break
+				elif isinstance(thumbnails, dict):
+					cover_url = get_value(thumbnails, 'url', 'src', 'imageUrl')
+				if cover_url:
+					break
 		cover = self._get_pear_cover(str(cover_url or ''))
 		return {
 			'available': True,
@@ -250,10 +365,13 @@ class MediaProvider:
 			'artist': artist,
 			'album': album,
 			'app': 'Pear Desktop',
-			'playing': bool(playing),
-			'video_id': str(track.get('videoId') or track.get('id') or ''),
+			# None means that this endpoint supplied metadata but no playback
+			# state. Do not turn that into False: a missing state must not make
+			# the main loop alternate between media and idle mode.
+			'playing': None if playing is None else bool(playing),
+			'video_id': str(source_value('videoId', 'id') or ''),
 			'elapsed': player.get('seekbarCurrentPosition', track.get('elapsedSeconds')),
-			'duration': track.get('duration', track.get('songDuration')),
+			'duration': source_value('duration', 'songDuration', 'durationSeconds'),
 			'cover': cover,
 		}
 
