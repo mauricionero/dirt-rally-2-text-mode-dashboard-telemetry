@@ -39,7 +39,10 @@ class G923Input:
 		use_button=1,
 		gear_up_button=4,
 		gear_down_button=5,
+		menu_button=6,
 		hat_index=0,
+		dpad_up_button=11,
+		dpad_down_button=12,
 		dpad_left_button=13,
 		dpad_right_button=14,
 		debug=False,
@@ -59,11 +62,15 @@ class G923Input:
 		self.use_button = int(use_button)
 		self.gear_up_button = int(gear_up_button)
 		self.gear_down_button = int(gear_down_button)
+		self.menu_button = int(menu_button)
 		self.hat_index = int(hat_index)
+		self.dpad_up_button = int(dpad_up_button)
+		self.dpad_down_button = int(dpad_down_button)
 		self.dpad_left_button = int(dpad_left_button)
 		self.dpad_right_button = int(dpad_right_button)
 		self.debug = bool(debug)
 		self.previous_buttons = set()
+		self.previous_dpad = (0, 0)
 		self.pedal_rest = {}
 		self.next_debug = 0.0
 
@@ -168,6 +175,26 @@ class G923Input:
 	def _brake(self):
 		return self._pedal(self.brake_axis, self.brake_invert)
 
+	def _dpad(self):
+		"""Return the D-pad as (horizontal, vertical), each in -1..1."""
+		hat_x = 0
+		hat_y = 0
+		if self.hat_index >= 0 and self.hat_index < self.joystick.get_numhats():
+			hat_x, hat_y = self.joystick.get_hat(self.hat_index)
+			return int(hat_x), int(hat_y)
+		# Some DirectInput/SDL combinations expose the POV as four buttons.
+		# The G923 mapping used by the generic 15-button Controller is:
+		# up=11, down=12, left=13, right=14.
+		if self._button(self.dpad_left_button):
+			hat_x = -1
+		elif self._button(self.dpad_right_button):
+			hat_x = 1
+		if self._button(self.dpad_up_button):
+			hat_y = 1
+		elif self._button(self.dpad_down_button):
+			hat_y = -1
+		return hat_x, hat_y
+
 	def poll(self):
 		"""Return active, steering, forward/reverse pedals, mask and events."""
 		if not self.available:
@@ -178,24 +205,20 @@ class G923Input:
 			throttle = self._accelerator()
 			reverse = self._brake()
 			mask = 16 if self._button(self.fire_button) else 0
-			hat_x = 0
-			if self.hat_index >= 0 and self.hat_index < self.joystick.get_numhats():
-				hat_x, _hat_y = self.joystick.get_hat(self.hat_index)
-			else:
-				# SDL's generic Controller mapping can expose the G923 D-pad as
-				# four buttons instead of a POV hat.
-				if self._button(self.dpad_left_button):
-					hat_x = -1
-				elif self._button(self.dpad_right_button):
-					hat_x = 1
+			hat_x, hat_y = self._dpad()
 			if hat_x < 0:
 				mask |= 64  # strafe left
 			elif hat_x > 0:
 				mask |= 128  # strafe right
 
+			current_dpad = (int(hat_x), int(hat_y))
+			previous_dpad = self.previous_dpad
+			self.previous_dpad = current_dpad
+
 			current_buttons = {
 				button for button in (
-					self.use_button, self.gear_up_button, self.gear_down_button
+					self.use_button, self.gear_up_button, self.gear_down_button,
+					self.menu_button,
 				) if self._button(button)
 			}
 			pressed = current_buttons - self.previous_buttons
@@ -207,6 +230,19 @@ class G923Input:
 				events.append('cycle_next')
 			if self.gear_down_button in pressed:
 				events.append('cycle_previous')
+			if self.menu_button in pressed:
+				events.append('menu')
+			# D-pad presses are edge-triggered for menu navigation. During normal
+			# gameplay only the horizontal component above becomes strafe input.
+			if current_dpad != previous_dpad:
+				if hat_y > 0:
+					events.append('menu_up')
+				elif hat_y < 0:
+					events.append('menu_down')
+				if hat_x < 0:
+					events.append('menu_left')
+				elif hat_x > 0:
+					events.append('menu_right')
 
 			if self.debug:
 				now = time.monotonic()

@@ -41,7 +41,7 @@ SCREEN_HEIGHT = 64
 # The physical OLED has room for two readable 7-pixel text rows at the bottom.
 # The game is rendered in the remaining 48 rows.
 GAME_HEIGHT = 48
-GAME_VERTICAL_OFFSET = 4  # show a little more of the lower game image
+GAME_VERTICAL_OFFSET = 6  # move the game image up slightly in the OLED window
 DOOM_FOV_DEGREES = 70.0  # narrower than Doom's 90 degrees: more zoom
 # Slightly slower than the Duum native real-time values, which feel fast on
 # the tiny OLED. This affects game entities/timers, not input or OLED FPS.
@@ -49,6 +49,12 @@ DOOM_SIMULATION_SPEED = 0.50
 # The game/input simulation remains responsive; only OLED frame submissions
 # are capped to reduce visible tearing while the I2C framebuffer is flushing.
 DOOM_RENDER_FPS = 15.0
+# The SSD1306 has no usable frame-sync signal exposed to the host. This is a
+# logical vsync: do not start the next frame while the previous framebuffer
+# still has bytes waiting on the CH341/I2C link.
+DOOM_VSYNC_ENABLED = True
+DOOM_VSYNC_MAX_FLUSH_PASSES = 4
+DOOM_VSYNC_FLUSH_BUDGET_MS = 30.0
 # Image-only brightness.  This changes the RGB-to-1-bit conversion, not the
 # SSD1306 contrast/current setting.
 DOOM_IMAGE_BRIGHTNESS_DEFAULT = 100
@@ -71,11 +77,16 @@ DOOM_WHEEL_STEERING_INVERT = False
 DOOM_WHEEL_STEERING_DEADZONE = 0.04
 DOOM_WHEEL_STEERING_SATURATION = 0.20  # approx. 90 degrees from centre
 DOOM_WHEEL_PEDAL_DEADZONE = 0.03
+# Natural car-like behavior: wheel left/right changes are inverted in reverse.
+INVERT_REVERSE = True
 DOOM_WHEEL_FIRE_BUTTON = 2       # circle
 DOOM_WHEEL_USE_BUTTON = 0        # X
 DOOM_WHEEL_GEAR_UP_BUTTON = 4
 DOOM_WHEEL_GEAR_DOWN_BUTTON = 5
+DOOM_WHEEL_MENU_BUTTON = 6       # R2 on the G923 DirectInput mapping
 DOOM_WHEEL_HAT = 0
+DOOM_WHEEL_DPAD_UP_BUTTON = 11
+DOOM_WHEEL_DPAD_DOWN_BUTTON = 12
 DOOM_WHEEL_DPAD_LEFT_BUTTON = 13
 DOOM_WHEEL_DPAD_RIGHT_BUTTON = 14
 DOOM_WHEEL_DEBUG = False
@@ -286,6 +297,75 @@ def _draw_hud_text(pixels, x, y, text):
             break
 
 
+def _draw_oled_menu(pixels, app):
+    """Render Duum's menu in a compact form suited to the 128x64 OLED."""
+    if getattr(app, 'menu', None) is None:
+        return
+    rows = list(app.menu_rows())
+    if not rows:
+        return
+
+    # The original Duum menu targets 320x200. Replace the whole tiny display
+    # while paused so no part of the oversized desktop panel leaks through.
+    for y in range(SCREEN_HEIGHT):
+        for x in range(SCREEN_WIDTH):
+            pixels[y][x] = False
+
+    for x in range(SCREEN_WIDTH):
+        pixels[0][x] = True
+        pixels[SCREEN_HEIGHT - 1][x] = True
+    for y in range(SCREEN_HEIGHT):
+        pixels[y][0] = True
+        pixels[y][SCREEN_WIDTH - 1] = True
+
+    screen = int(app.menu[0])
+    title = ('DOOM', 'OPTIONS', 'CONTROLS')[screen] if 0 <= screen <= 2 else 'MENU'
+    _draw_text(pixels, 5, 4, title)
+    for x in range(4, SCREEN_WIDTH - 4):
+        pixels[11][x] = True
+
+    # Controls can contain long platform-specific labels. Keep the OLED menu
+    # useful without trying to squeeze the desktop wording into 128 columns.
+    compact = {
+        'Resume': 'RESUME',
+        'Options': 'OPTIONS',
+        'Quit': 'QUIT',
+        'Music': 'MUSIC',
+        'FPS counter': 'FPS',
+        'Controls': 'CONTROLS',
+        'Back': 'BACK',
+        'Reset to defaults': 'RESET',
+        'this platform cannot remap keys': 'NO REMAP',
+    }
+    visible_rows = 5
+    selected_index = max(0, min(int(app.menu[1]), len(rows) - 1))
+    max_start = max(0, len(rows) - visible_rows)
+    start = max(0, min(selected_index - visible_rows + 1, max_start))
+    visible = rows[start:start + visible_rows]
+
+    # Small chevrons indicate that the list continues outside the OLED.
+    if start > 0:
+        for offset in range(3):
+            _set_pixel(pixels, 123 - offset, 13 + offset)
+            _set_pixel(pixels, 124 + offset, 13 + offset)
+    if start + visible_rows < len(rows):
+        for offset in range(3):
+            _set_pixel(pixels, 123 - offset, 59 - offset)
+            _set_pixel(pixels, 124 + offset, 59 - offset)
+
+    for offset, (label, value) in enumerate(visible):
+        row_index = start + offset
+        y = 15 + offset * 9
+        selected = row_index == selected_index
+        if selected:
+            for x in range(3, SCREEN_WIDTH - 3):
+                pixels[y - 2][x] = True
+                pixels[y + 5][x] = True
+        _draw_text(pixels, 6, y, compact.get(label, label.upper()))
+        if value:
+            _draw_text(pixels, 98, y, str(value).upper())
+
+
 def draw_status(pixels, app):
     """Replace the bottom 16 pixels with two readable low-resolution rows."""
     for y in range(GAME_HEIGHT, SCREEN_HEIGHT):
@@ -326,7 +406,10 @@ class DoomWadMode:
             use_button=DOOM_WHEEL_USE_BUTTON,
             gear_up_button=DOOM_WHEEL_GEAR_UP_BUTTON,
             gear_down_button=DOOM_WHEEL_GEAR_DOWN_BUTTON,
+            menu_button=DOOM_WHEEL_MENU_BUTTON,
             hat_index=DOOM_WHEEL_HAT,
+            dpad_up_button=DOOM_WHEEL_DPAD_UP_BUTTON,
+            dpad_down_button=DOOM_WHEEL_DPAD_DOWN_BUTTON,
             dpad_left_button=DOOM_WHEEL_DPAD_LEFT_BUTTON,
             dpad_right_button=DOOM_WHEEL_DPAD_RIGHT_BUTTON,
             debug=DOOM_WHEEL_DEBUG,
@@ -353,6 +436,33 @@ class DoomWadMode:
         print(f'DOOM image brightness: {self.image_brightness}%')
         return True
 
+    def _flush_frame(self):
+        """Finish this framebuffer before allowing another one to be drawn.
+
+        The driver deliberately keeps only the newest byte for each OLED
+        position, rather than building a queue.  That is good for recovery,
+        but a fast turn can still leave the lower pages of a frame waiting
+        while the next frame changes the upper pages.  Completing the pending
+        runs here gives the slow display a frame boundary and acts as a
+        software-vsync.  If the adapter makes no progress, return immediately
+        so a disconnected panel cannot freeze the game loop.
+        """
+        result = None
+        passes = DOOM_VSYNC_MAX_FLUSH_PASSES if DOOM_VSYNC_ENABLED else 1
+        for _ in range(max(1, passes)):
+            result = self.flush(
+                max_bytes=1024,
+                max_runs=128,
+                time_budget_ms=DOOM_VSYNC_FLUSH_BUDGET_MS,
+            )
+            if result.get('error'):
+                return result
+            if result.get('pending_bytes', 0) <= 0:
+                return result
+            if result.get('sent_bytes', 0) <= 0:
+                return result
+        return result or {'pending_bytes': 0, 'sent_bytes': 0, 'runs': 0}
+
     def run(self):
         if DUUM_IMPORT_ERROR is not None:
             print(f'DOOM WAD: motor Duum indisponivel: {DUUM_IMPORT_ERROR}')
@@ -375,6 +485,7 @@ class DoomWadMode:
         engine.AFTER_SECRET = {}
         engine.FOV = math.radians(DOOM_FOV_DEGREES)
         engine.TIME_SCALE = DOOM_SIMULATION_SPEED
+        engine.INVERT_REVERSE_STEERING = INVERT_REVERSE
         canvas = Canvas(SCREEN_WIDTH, SCREEN_HEIGHT)
         app = engine.Duum()
         app.allow_quit = True
@@ -384,7 +495,12 @@ class DoomWadMode:
             self.input.close()
             return False
         app.opened()
-        print(f'DOOM WAD | {self.wad_path.name} | {self.level} | W/S mover | SHIFT correr | mouse girar | ESC menu | Q sai')
+        print(
+            f'DOOM WAD | {self.wad_path.name} | {self.level} | '
+            f'efeitos={"sim" if app.have_sfx else "nao"} '
+            f'musica={"sim" if app.have_mus else "nao"} | '
+            'W/S mover | SHIFT correr | R2/ESC menu | Q sai'
+        )
         next_render = time.perf_counter()
         render_pending = True
         render_interval = 1.0 / DOOM_RENDER_FPS
@@ -403,6 +519,21 @@ class DoomWadMode:
                             app.cycle_weapon(1)
                         elif wheel_event == 'cycle_previous':
                             app.cycle_weapon(-1)
+                        elif wheel_event == 'menu':
+                            # Match the keyboard Escape path so R2 opens and
+                            # closes the same in-game menu without inventing a
+                            # second menu state for the wheel.
+                            app.key(27, 0, False)
+                        elif app.menu is not None:
+                            menu_scans = {
+                                'menu_up': 1,
+                                'menu_down': 2,
+                                'menu_right': 3,
+                                'menu_left': 4,
+                            }
+                            scan = menu_scans.get(wheel_event)
+                            if scan is not None:
+                                app.key(0, scan, False)
                 else:
                     desktop.set_analog_controls(False, 0.0, 0.0, 0.0)
                 desktop.set_keys(mask)
@@ -421,16 +552,32 @@ class DoomWadMode:
                     render_pending = True
                 now = time.perf_counter()
                 if render_pending and now >= next_render:
+                    # A previous transfer that hit the pass limit gets
+                    # priority. Never redraw over it: that is precisely what
+                    # made the bottom OLED pages lag behind during turns.
+                    if self.display.pending_bytes() > 0:
+                        result = self._flush_frame()
+                        if result.get('error'):
+                            print('DOOM WAD I2C:', result['error'])
+                            break
+                        if result.get('pending_bytes', 0) > 0:
+                            next_render = time.perf_counter() + render_interval
+                            time.sleep(FRAME_SLEEP)
+                            continue
                     app.draw(canvas)
                     pixels = canvas_to_pixels(canvas, self.image_brightness)
                     draw_status(pixels, app)
+                    _draw_oled_menu(pixels, app)
                     self.display.draw_bitmap(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, pixels)
-                    result = self.flush(max_bytes=1024, max_runs=128, time_budget_ms=30.0)
+                    result = self._flush_frame()
                     if result.get('error'):
                         print('DOOM WAD I2C:', result['error'])
                         break
-                    render_pending = False
-                    next_render = now + render_interval
+                    # If the adapter could not make progress, keep the frame
+                    # pending and retry; otherwise pace from the end of the
+                    # completed transfer instead of catching up in a burst.
+                    render_pending = result.get('pending_bytes', 0) > 0
+                    next_render = time.perf_counter() + render_interval
                 time.sleep(FRAME_SLEEP)
         finally:
             app.closed()

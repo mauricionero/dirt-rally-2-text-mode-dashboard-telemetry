@@ -406,6 +406,8 @@ class DoomMode:
 	MOVE_STEP = 0.22
 	TURN_STEP = math.radians(12.0)
 	FLASH_FRAMES = 3
+	VSYNC_MAX_FLUSH_PASSES = 4
+	VSYNC_FLUSH_BUDGET_MS = 30.0
 
 	MAP = (
 		'################',
@@ -450,6 +452,21 @@ class DoomMode:
 
 	def _turn(self, angle):
 		self.player_angle = (self.player_angle + angle) % (2.0 * math.pi)
+
+	def _flush_frame(self):
+		"""Complete the current OLED diff before sending another frame."""
+		result = None
+		for _ in range(self.VSYNC_MAX_FLUSH_PASSES):
+			result = self.flush(
+				max_bytes=1024,
+				max_runs=128,
+				time_budget_ms=self.VSYNC_FLUSH_BUDGET_MS,
+			)
+			if result.get('error') or result.get('pending_bytes', 0) <= 0:
+				return result
+			if result.get('sent_bytes', 0) <= 0:
+				return result
+		return result or {'pending_bytes': 0, 'sent_bytes': 0, 'runs': 0}
 
 	def _strafe(self, distance):
 		next_x = self.player_x + math.cos(self.player_angle + math.pi / 2.0) * distance
@@ -573,12 +590,21 @@ class DoomMode:
 				self._read_keyboard()
 				now = time.perf_counter()
 				if now >= next_frame:
+					# Finish an older transfer before replacing its framebuffer.
+					if self.display.pending_bytes() > 0:
+						result = self._flush_frame()
+						if result.get('error'):
+							print('DOOM OLED I2C:', result['error'])
+							break
+						if result.get('pending_bytes', 0) > 0:
+							next_frame = time.perf_counter() + frame_time
+							continue
 					self.display.draw_bitmap(0, 0, self.WIDTH, self.HEIGHT, self._render())
-					result = self.flush(max_bytes=1024, max_runs=128, time_budget_ms=30.0)
+					result = self._flush_frame()
 					if result.get('error'):
 						print('DOOM OLED I2C:', result['error'])
 						break
-					next_frame = now + frame_time
+					next_frame = time.perf_counter() + frame_time
 				else:
 					time.sleep(0.001)
 		finally:
